@@ -241,6 +241,18 @@ class OellmMHC(nn.Module):
         x = (h_pre.to(streams.dtype).unsqueeze(-1) * streams).sum(dim=-2)
         return x, (h_post, h_res)
 
+    def write_streams(
+        self, streams: torch.Tensor, outs: torch.Tensor, pending
+    ) -> torch.Tensor:
+        """``write`` with one output per stream (``outs`` ``[t, n, h]``, Engram's
+        per-stream gates):
+        ``h_res @ streams + h_post_m * outs_m`` (Megatron ``_mhc_write_streams``)."""
+        if len(pending) == 3:  # the side-stream Sinkhorn of a split read
+            torch.cuda.current_stream().wait_event(pending[2])
+        h_post, h_res = (p.to(streams.dtype) for p in pending[:2])
+        mixed = (h_res.unsqueeze(-1) * streams.unsqueeze(-3)).sum(dim=-2)
+        return mixed + h_post.unsqueeze(-1) * outs.to(streams.dtype)
+
     def write(self, streams: torch.Tensor, out: torch.Tensor, pending) -> torch.Tensor:
         if (
             self.fused
@@ -1775,9 +1787,43 @@ class OellmEngram(MambaBase, nn.Module):
         mem = self.dim * len(self.sizes)
         self.key_proj = nn.Linear(mem, h, bias=False)
         self.value_proj = nn.Linear(mem, h, bias=False)
-        self.hidden_norm = OellmRMSNorm(h, config.rms_norm_eps)
+        # engram_gate_query_eps: the query norm's eps (the per-stream gate trial:
+        # 1e-12, scale-invariant)
+        eps_q = getattr(config, "engram_gate_query_eps", None)
+        eps_q = config.rms_norm_eps if eps_q is None else float(eps_q)
+        self.hidden_norm = OellmRMSNorm(h, eps_q)
         self.key_norm = OellmRMSNorm(h, config.rms_norm_eps)
         self.signed_sqrt = config.engram_gate_signed_sqrt
+        # engram_branch_gates: one gate per mHC stream (stream m > 0:
+        # key_proj_extra.<m-1>, key_norm_extra, hidden_norm_extra), the query the
+        # read / the stream / read + query_mix (stream - read); one output per stream,
+        # the conv over the streams as separate channels (state [n * h, pad])
+        self.branch_gates = bool(getattr(config, "engram_branch_gates", False))
+        self.branch_query = getattr(config, "engram_branch_query", "read")
+        self.n_gates = int(config.mhc_expansion_rate) if self.branch_gates else 1
+        if self.branch_gates:
+            if config.residual != "mhc":
+                raise ValueError("engram_branch_gates needs the mHC residual")
+            self.key_proj_extra = nn.ModuleList(
+                nn.Linear(mem, h, bias=False) for _ in range(self.n_gates - 1)
+            )
+            self.key_norm_extra = nn.ModuleList(
+                OellmRMSNorm(h, config.rms_norm_eps) for _ in range(self.n_gates - 1)
+            )
+            self.hidden_norm_extra = nn.ModuleList(
+                OellmRMSNorm(h, eps_q) for _ in range(self.n_gates - 1)
+            )
+        self.gate_terms = None
+        learned = self.branch_gates and self.branch_query == "learned"
+        logit_scale = bool(getattr(config, "engram_gate_logit_scale", False))
+        if learned or logit_scale:
+            self.gate_terms = nn.Module()
+            self.gate_terms.query_mix = (
+                nn.Parameter(torch.zeros(self.n_gates)) if learned else None
+            )
+            self.gate_terms.logit_scale = (
+                nn.Parameter(torch.ones(self.n_gates)) if logit_scale else None
+            )
         # OELLM_ENGRAM_OUT_SCALE: multiplies the Engram layer's output (diagnostic:
         # how much the hashed n-gram path drives a behaviour; 1 = as trained)
         self.out_scale = float(os.environ.get("OELLM_ENGRAM_OUT_SCALE", "1"))
@@ -1811,7 +1857,7 @@ class OellmEngram(MambaBase, nn.Module):
         return (self.model_config.dtype, torch.int64)
 
     def get_state_shape(self):
-        return ((self.h, self.pad), (self.hist,))
+        return ((self.h * self.n_gates, self.pad), (self.hist,))
 
     def _host(self) -> torch.Tensor:
         if self.host_table is None:
@@ -1950,13 +1996,26 @@ class OellmEngram(MambaBase, nn.Module):
                 lookup += 1
         return torch.stack(out, dim=-1)
 
+    def _conv_weight(self) -> torch.Tensor:
+        """The depthwise conv weight over ``n_gates * h`` channels (the streams'
+        copies of the same
+        filter with per-stream gates; ``h`` channels otherwise)."""
+        w = self.conv1d.weight
+        if self.n_gates == 1:
+            return w
+        hit = self.__dict__.get("_conv_w")
+        if hit is None or hit[0] != (w.data_ptr(), w._version):
+            hit = ((w.data_ptr(), w._version), w.repeat(self.n_gates, 1, 1))
+            self.__dict__["_conv_w"] = hit
+        return hit[1]
+
     def _conv(self, v: torch.Tensor, state: torch.Tensor):
-        """V [s, h], state [h, pad] -> (conv [s, h], new state)."""
+        """V [s, c], state [c, pad] -> (conv [s, c], new state); c = n_gates * h."""
         padded = torch.cat([state.to(v.dtype), v.transpose(0, 1)], dim=-1)
         conv = F.conv1d(
             padded.unsqueeze(0),
-            self.conv1d.weight,
-            groups=self.h,
+            self._conv_weight(),
+            groups=v.shape[-1],
             dilation=self.dilation,
         )
         return conv[0].transpose(0, 1), padded[:, padded.shape[-1] - self.pad :]
@@ -1964,11 +2023,72 @@ class OellmEngram(MambaBase, nn.Module):
     def _conv_decode(self, v: torch.Tensor, state: torch.Tensor):
         padded = torch.cat([state.to(v.dtype), v.unsqueeze(-1)], dim=-1)
         conv = F.conv1d(
-            padded, self.conv1d.weight, groups=self.h, dilation=self.dilation
+            padded, self._conv_weight(), groups=v.shape[-1], dilation=self.dilation
         )
         return conv[:, :, 0], padded[:, :, padded.shape[-1] - self.pad :]
 
-    def forward(self, x: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+    def _branch_queries(
+        self, read: torch.Tensor, streams: torch.Tensor
+    ) -> torch.Tensor:
+        """The gate queries ``[t, n, h]`` (Megatron ``EngramLayer._branch_queries``)."""
+        read = read.unsqueeze(-2)
+        if self.branch_query == "read":
+            return read.expand(-1, self.n_gates, -1)
+        streams = streams.to(read.dtype)
+        if self.branch_query == "stream":
+            return streams
+        assert self.gate_terms is not None and self.gate_terms.query_mix is not None
+        lam = self.gate_terms.query_mix.to(read.dtype).view(-1, 1)
+        return read + lam * (streams - read)
+
+    def _branch_gate_logits(self, q: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        """``<RMSNorm_m(q_m), RMSNorm_m(k_m)>`` per stream, ``[t, n, 1]`` fp32 (Megatron
+        ``EngramLayer._branch_gate_logits``)."""
+        weight = torch.cat(
+            [self.key_proj.weight] + [p.weight for p in self.key_proj_extra]
+        )
+        k = F.linear(e, weight.to(e.dtype)).unflatten(-1, (self.n_gates, -1))
+        w = torch.stack(
+            [
+                hn.weight.float() * kn.weight.float()
+                for hn, kn in zip(
+                    [self.hidden_norm, *self.hidden_norm_extra],
+                    [self.key_norm, *self.key_norm_extra],
+                )
+            ]
+        )
+        dot = ((q * w.to(q.dtype)) * k).sum(-1, keepdim=True, dtype=torch.float32)
+        dim = q.shape[-1]
+
+        def inv_rms(x, eps):
+            ms = (
+                torch.linalg.vector_norm(
+                    x, dim=-1, keepdim=True, dtype=torch.float32
+                ).square()
+                / dim
+            )
+            return torch.rsqrt(ms + eps)
+
+        return dot * inv_rms(q, self.hidden_norm.eps) * inv_rms(k, self.key_norm.eps)
+
+    def _norm_gated(self, v: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+        """``conv_norm(alpha_m * v)`` for ``v`` [t, 1, h], ``alpha`` [t, n, 1] (Megatron
+        ``EngramLayer._norm_gated``)."""
+        assert self.conv_norm is not None
+        ms = v.float().pow(2).mean(-1, keepdim=True)
+        a = alpha.float()
+        beta = a * torch.rsqrt(a.square() * ms + self.conv_norm.eps)
+        return (v * self.conv_norm.weight.to(v.dtype)) * beta.to(v.dtype)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        input_ids: torch.Tensor,
+        streams: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``x`` the mHC read ``[t, h]``; with ``engram_branch_gates`` also the
+        ``streams`` ``[t, n, h]``,
+        and the output is one per stream, ``[t, n, h]``."""
         t = x.shape[0]
         m = _layer_metadata(self.prefix)
         ids = self.token_map[input_ids] if self.use_token_map else input_ids
@@ -2027,14 +2147,36 @@ class OellmEngram(MambaBase, nn.Module):
             e = e * self.sign_table[torch.cat(signs)].to(e.dtype)
         e = e.reshape(n, -1)
         xs = x[:n]
-        kk, vv = self.key_proj(e), self.value_proj(e)
-        gate = (self.hidden_norm(xs).float() * self.key_norm(kk).float()).sum(
-            -1, keepdim=True
-        ) / self.h**0.5
+        logit_scale = None if self.gate_terms is None else self.gate_terms.logit_scale
+        if self.branch_gates:
+            assert streams is not None, (
+                "engram_branch_gates: the layer needs the mHC streams"
+            )
+            q = self._branch_queries(xs, streams[:n])
+            gate = self._branch_gate_logits(q, e) / self.h**0.5  # [n, G, 1]
+            vv = self.value_proj(e)
+        else:
+            kk, vv = self.key_proj(e), self.value_proj(e)
+            gate = (self.hidden_norm(xs).float() * self.key_norm(kk).float()).sum(
+                -1, keepdim=True
+            ) / self.h**0.5
+        if (
+            logit_scale is not None
+        ):  # [G, 1] onto [n, G, 1] (per stream) or [n, 1] (G = 1)
+            gate = gate * logit_scale.to(gate.dtype).view(-1, 1)
         if self.signed_sqrt:
             gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-        vv = torch.sigmoid(gate).to(vv.dtype) * vv
-        conv_in = vv if self.conv_norm is None else self.conv_norm(vv)
+        if self.branch_gates:
+            alpha = torch.sigmoid(gate).to(vv.dtype)
+            v1 = vv.unsqueeze(-2)  # [n, 1, h], gated per stream
+            conv_in = (
+                alpha * v1 if self.conv_norm is None else self._norm_gated(v1, alpha)
+            )
+            vv = (alpha * v1).reshape(n, -1)  # [n, G * h]
+            conv_in = conv_in.reshape(n, -1)
+        else:
+            vv = torch.sigmoid(gate).to(vv.dtype) * vv
+            conv_in = vv if self.conv_norm is None else self.conv_norm(vv)
         outs = []
         if decode_slots is not None:
             assert conv_state is not None and id_state is not None
@@ -2042,7 +2184,7 @@ class OellmEngram(MambaBase, nn.Module):
             outs.append(c)
             conv_state[decode_slots] = nst.to(conv_state.dtype)
             id_state[decode_slots] = decode_ids
-        zero_conv = conv_in.new_zeros(self.h, self.pad)
+        zero_conv = conv_in.new_zeros(conv_in.shape[-1], self.pad)
         for (a, b, slot, has_init), nid in zip(spans, new_ids):
             st = conv_state[slot] if (slot is not None and has_init) else zero_conv
             c, nst = self._conv(conv_in[a:b], st)
@@ -2055,6 +2197,8 @@ class OellmEngram(MambaBase, nn.Module):
             y = y * self.out_scale
         if n < t:
             y = torch.cat([y, y.new_zeros(t - n, y.shape[-1])])
+        if self.branch_gates:
+            y = y.view(t, self.n_gates, self.h)
         return y
 
 
@@ -2069,7 +2213,8 @@ class OellmAmbitiousLayer(nn.Module):
         # (g_v is already folded into o_proj at export). None for every other layer
         # and for a checkpoint without the gates.
         self.res_gate = None
-        # the identity of _gated, cached per (n, device, dtype): _gated runs inside the decode graph
+        # the identity of _gated, cached per (n, device, dtype): _gated runs inside the
+        # decode graph
         # (_mhc_post), so it must not allocate a fresh eye on every call
         self._eyes: dict[tuple, torch.Tensor] = {}
         if self.kind == "kvshare":
@@ -2209,6 +2354,11 @@ class OellmAmbitiousLayer(nn.Module):
         return self.mhc.write(streams, out, (post, self._gated(res)))
 
     def _mhc_forward(self, streams, input_ids):
+        if self.kind == "engram" and self.mixer.branch_gates:  # one output per stream
+            x, pending = self.mhc.read(streams)
+            return self.mhc.write_streams(
+                streams, self.mixer(x, input_ids, streams), pending
+            )
         x, pending = self.mhc.read(streams)
         post, res = pending
         return self.mhc.write(
