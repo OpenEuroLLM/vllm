@@ -2041,13 +2041,30 @@ class OellmEngram(MambaBase, nn.Module):
         lam = self.gate_terms.query_mix.to(read.dtype).view(-1, 1)
         return read + lam * (streams - read)
 
-    def _branch_gate_logits(self, q: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
-        """``<RMSNorm_m(q_m), RMSNorm_m(k_m)>`` per stream, ``[t, n, 1]`` fp32 (Megatron
-        ``EngramLayer._branch_gate_logits``)."""
+    def _gate_params(self, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        """The concatenated key projection and the stacked norm products.
+
+        Both depend only on the parameters, so they are built once and reused: the
+        concatenation and the stack were a per-step allocation in the forward path,
+        and an op that keeps the surrounding region out of CUDA-graph capture.
+        The cache is keyed on the parameters' storage pointers, so a weight
+        reload (a new tensor) rebuilds it.
+        """
+        params = [
+            self.key_proj.weight,
+            *[p.weight for p in self.key_proj_extra],
+            self.hidden_norm.weight,
+            *[p.weight for p in self.hidden_norm_extra],
+            self.key_norm.weight,
+            *[p.weight for p in self.key_norm_extra],
+        ]
+        key = (tuple(p.data_ptr() for p in params), dtype, self.key_proj.weight.device)
+        cached = getattr(self, "_gate_params_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
         weight = torch.cat(
             [self.key_proj.weight] + [p.weight for p in self.key_proj_extra]
-        )
-        k = F.linear(e, weight.to(e.dtype)).unflatten(-1, (self.n_gates, -1))
+        ).to(dtype)
         w = torch.stack(
             [
                 hn.weight.float() * kn.weight.float()
@@ -2056,7 +2073,15 @@ class OellmEngram(MambaBase, nn.Module):
                     [self.key_norm, *self.key_norm_extra],
                 )
             ]
-        )
+        ).to(dtype)
+        self._gate_params_cache = (key, weight, w)
+        return weight, w
+
+    def _branch_gate_logits(self, q: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        """``<RMSNorm_m(q_m), RMSNorm_m(k_m)>`` per stream, ``[t, n, 1]`` fp32 (Megatron
+        ``EngramLayer._branch_gate_logits``)."""
+        weight, w = self._gate_params(e.dtype)
+        k = F.linear(e, weight).unflatten(-1, (self.n_gates, -1))
         dot = ((q * w.to(q.dtype)) * k).sum(-1, keepdim=True, dtype=torch.float32)
         dim = q.shape[-1]
 
