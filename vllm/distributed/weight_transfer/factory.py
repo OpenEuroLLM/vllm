@@ -257,6 +257,20 @@ WeightTransferEngineFactory.register_engine(
 )
 
 
+# oellm_ambitious: in-place refit instead of the layerwise reload (oellm_engine.py)
+WeightTransferEngineFactory.register_engine(
+    "oellm_nccl",
+    "vllm.distributed.weight_transfer.oellm_engine",
+    "OellmNCCLWeightTransferEngine",
+)
+
+WeightTransferEngineFactory.register_engine(
+    "oellm_disk",
+    "vllm.distributed.weight_transfer.oellm_engine",
+    "OellmDiskWeightTransferEngine",
+)
+
+
 # Trainer-side engines, parallel to the worker registry above.
 WeightTransferTrainerFactory.register_engine(
     "nccl",
@@ -286,4 +300,10 @@ WeightTransferTrainerFactory.register_engine(
     "nccl_m2n",
     "vllm.distributed.weight_transfer.m2n_trainer",
     "M2NTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
+    "oellm_nccl",
+    "vllm.distributed.weight_transfer.oellm_engine",
+    "OellmNCCLTrainerWeightTransferEngine",
 )
