@@ -194,6 +194,14 @@ class OellmMHC(nn.Module):
         self.alpha_post = nn.Parameter(torch.zeros(1))
         self.alpha_res = nn.Parameter(torch.zeros(1))
 
+    @torch.no_grad()
+    def refresh_derived(self) -> bool:
+        phi_t = getattr(self, "_phi_t", None)
+        if phi_t is None:
+            return False
+        phi_t.copy_(self.phi.detach().t().to(phi_t.dtype))
+        return True
+
     def read(self, streams: torch.Tensor):
         if (
             self.fused
@@ -1484,7 +1492,7 @@ class OellmMoE(nn.Module):
     # here as Megatron's fsdp_fp8_param_gather does (E4M3 -> fp32, times the scale, one
     # bf16
     # rounding): the experts hold exactly the weights the run's forward used
-    def load_stacked(self, name: str, w: torch.Tensor) -> None:
+    def load_stacked(self, name: str, w: torch.Tensor, refit: bool = False) -> None:
         if self.fp8:
             pending = self.__dict__.setdefault("_fp8_pending", {})
             pending[name] = w
@@ -1492,6 +1500,8 @@ class OellmMoE(nn.Module):
             if base not in pending or base + "_scale" not in pending:
                 return
             q, sc = pending.pop(base), pending.pop(base + "_scale")
+            if refit and self._refit_fp8(base, q, sc):
+                return
             if self.fp8_w8a16:  # the scales for the weight-only FP8 kernel (_to_fp8)
                 self.__dict__.setdefault("_fp8_scales", {})[base] = sc
             if self.fp8_direct:
@@ -1537,6 +1547,55 @@ class OellmMoE(nn.Module):
 
     def _expert_loader(self, param: torch.Tensor, loaded: torch.Tensor) -> None:
         param.data.copy_(loaded[self.first : self.first + self.local])
+
+    def _refit_fp8(self, base: str, q: torch.Tensor, sc: torch.Tensor) -> bool:
+        """Refit of experts that are E4M3 on the GPU already (OELLM_MOE_FP8_DIRECT, or
+        w8a16 after its first forward): the trainer's E4M3 bytes go into the expert
+        storage and its scales into the registered scale tensor, both in place. False
+        while the experts are still bf16 (the load path dequantizes them as at
+        startup)."""
+        if self.impl != "fused":
+            raise ValueError("fp8 expert refit needs OELLM_MOE=fused")
+        from vllm.model_executor.layers.fused_moe.fused_moe import _FP8_W8A16
+
+        suffix = "w13_weight" if base == "gate_up_proj" else "w2_weight"
+        params = dict(self.experts.named_parameters())
+        ((pname, param),) = [(n, p) for n, p in params.items() if n.endswith(suffix)]
+        if param.dtype != torch.float8_e4m3fn:
+            return False
+        ids = (
+            sorted(self.local_expert_ids)
+            if self.local_expert_ids is not None
+            else list(range(self.num_experts))
+        )
+        w = q.view(torch.float8_e4m3fn)
+        if base == "gate_up_proj":
+            for ex in ids:
+                param.weight_loader(
+                    param, w[ex, : self.inter], pname, shard_id="w1", expert_id=ex
+                )
+                param.weight_loader(
+                    param, w[ex, self.inter :], pname, shard_id="w3", expert_id=ex
+                )
+        else:
+            for ex in ids:
+                param.weight_loader(param, w[ex], pname, shard_id="w2", expert_id=ex)
+        entry = _FP8_W8A16.get(param.data_ptr())
+        if entry is None:
+            # not registered yet (no forward since startup): _to_fp8 registers these
+            self.__dict__.setdefault("_fp8_scales", {})[base] = sc
+            return True
+        scale, _ = entry
+        scale.copy_(sc[torch.tensor(ids)].to(scale.device, torch.float32))
+        return True
+
+    @torch.no_grad()
+    def refresh_derived(self) -> bool:
+        gate32 = getattr(self, "_gate_f32", None)
+        if gate32 is None:
+            return False
+        gate32.copy_(self.gate.detach().float())
+        return True
 
     def _to_fp8(self) -> None:
         """The loaded bf16 expert stacks -> E4M3 + the export's scales (local experts),
@@ -2041,6 +2100,28 @@ class OellmEngram(MambaBase, nn.Module):
         lam = self.gate_terms.query_mix.to(read.dtype).view(-1, 1)
         return read + lam * (streams - read)
 
+    @torch.no_grad()
+    def refresh_derived(self) -> bool:
+        done = False
+        cached = getattr(self, "_gate_params_cache", None)
+        if cached is not None:
+            key, weight, w = cached
+            self._gate_params_cache = None
+            new_weight, new_w = self._gate_params(key[1])
+            weight.copy_(new_weight)
+            w.copy_(new_w)
+            # keep the tensors the decode graphs read, under the rebuilt key
+            new_key = self._gate_params_cache[0]  # type: ignore[index]
+            self._gate_params_cache = (new_key, weight, w)
+            done = True
+        hit = self.__dict__.get("_conv_w")
+        if hit is not None:
+            c = self.conv1d.weight
+            hit[1].copy_(c.repeat(self.n_gates, 1, 1))
+            self.__dict__["_conv_w"] = ((c.data_ptr(), c._version), hit[1])
+            done = True
+        return done
+
     def _gate_params(self, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         """The concatenated key projection and the stacked norm products.
 
@@ -2247,6 +2328,12 @@ class OellmAmbitiousLayer(nn.Module):
                 str(layer_idx)
             )
             self.res_gate = None if gate is None else float(gate)
+            if gate is not None:
+                # rho as a buffer, not a Python float: the decode graphs read it by
+                # address, so an RL refit (model.layers.<i>.v_res_gate) updates it
+                self.register_buffer(
+                    "v_res_gate", torch.tensor(float(gate), dtype=torch.float32)
+                )
         self.pre_graph = DecodeGraph()
         self.post_graph = DecodeGraph()
         self.ckda_graph = DecodeGraph()
@@ -2373,7 +2460,7 @@ class OellmAmbitiousLayer(nn.Module):
             eye = self._eyes[key] = torch.eye(
                 res.shape[-1], dtype=res.dtype, device=res.device
             )
-        return torch.lerp(eye, res, self.res_gate)
+        return torch.lerp(eye, res, self.v_res_gate.to(res.dtype))
 
     def _mhc_post(self, streams, out, post, res):
         return self.mhc.write(streams, out, (post, self._gated(res)))
@@ -2585,6 +2672,76 @@ class OellmAmbitiousForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
     # -- weights: the export's names, mapped onto the TP-sharded modules
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = self._load(weights, refit=False)
+        params = dict(self.named_parameters())
+        missing = sorted(set(params) - loaded)
+        if missing:
+            raise ValueError(f"parameters not in the checkpoint: {missing[:10]} ...")
+        return loaded
+
+    # -- in-place weight refit (RL): the trainer streams the export's names, any subset
+    # in any number of calls, between begin_refit and finish_refit. Every tensor is
+    # copied into the storage the parameter already has: CUDA graphs captured the
+    # storage addresses, and some weights are views of a fused buffer (_in_proj). The
+    # derived copies the forward builds once (fp32 router / phi copies, the Engram gate
+    # products, the repeated conv filter, the fp8 scales) are rebuilt in place by
+    # finish_refit for the same reason. The Engram tables are frozen in RL: a host
+    # table is refused, a table on the GPU is copied like any weight.
+    _refit_ptrs: dict[str, tuple[int, torch.dtype, tuple[int, ...]]] | None = None
+
+    @torch.no_grad()
+    def begin_refit(self) -> None:
+        self._refit_ptrs = {
+            n: (p.data_ptr(), p.dtype, tuple(p.shape))
+            for n, p in self.named_parameters()
+        }
+        self._refit_loaded: set[str] = set()
+
+    @torch.no_grad()
+    def refit_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if getattr(self, "_refit_ptrs", None) is None:
+            self.begin_refit()
+        loaded = self._load(weights, refit=True)
+        self._refit_loaded |= loaded
+        return loaded
+
+    @torch.no_grad()
+    def finish_refit(self) -> dict[str, int]:
+        before = getattr(self, "_refit_ptrs", None)
+        if before is None:
+            raise RuntimeError("finish_refit without begin_refit / refit_weights")
+        moved = [
+            n
+            for n, p in self.named_parameters()
+            if before.get(n) != (p.data_ptr(), p.dtype, tuple(p.shape))
+        ]
+        if moved:
+            raise RuntimeError(
+                f"refit rebound parameter storage (CUDA graphs would read stale "
+                f"weights): {moved[:10]}"
+            )
+        pending = [
+            (n, sorted(m.__dict__["_fp8_pending"]))
+            for n, m in self.named_modules()
+            if m.__dict__.get("_fp8_pending")
+        ]
+        if pending:
+            raise RuntimeError(
+                f"fp8 experts without their scales (or vice versa): {pending[:4]}"
+            )
+        refreshed = 0
+        for module in self.modules():
+            refresh = getattr(module, "refresh_derived", None)
+            if refresh is not None:
+                refreshed += int(refresh())
+        loaded = len(self._refit_loaded)
+        self._refit_ptrs = None
+        self._refit_loaded = set()
+        return {"loaded": loaded, "refreshed": refreshed}
+
+    def _load(
+        self, weights: Iterable[tuple[str, torch.Tensor]], refit: bool
+    ) -> set[str]:
         params = dict(self.named_parameters())
         buffers = dict(self.named_buffers())
         loaded: set[str] = set()
@@ -2593,7 +2750,7 @@ class OellmAmbitiousForCausalLM(nn.Module, HasInnerState, IsHybrid):
             target, shard = self._map(name)
             if shard == "moe_stacked":
                 mod, pname = target.rsplit(".", 1)
-                modules[mod].load_stacked(pname, w)
+                modules[mod].load_stacked(pname, w, refit=refit)
                 loaded.update(
                     n for n in params if n.startswith(mod + ".experts.") or n == target
                 )
@@ -2616,6 +2773,11 @@ class OellmAmbitiousForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 if (
                     target not in params
                 ):  # OELLM_ENGRAM_TABLES mmap / ram: mapped from the shard
+                    if refit:
+                        raise ValueError(
+                            f"{name}: the Engram tables live in host memory and are "
+                            "frozen in RL; the trainer must not send them"
+                        )
                     continue
                 shard = None
             if target in params:
@@ -2633,9 +2795,6 @@ class OellmAmbitiousForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 raise KeyError(
                     f"no parameter for checkpoint tensor {name} (-> {target})"
                 )
-        missing = sorted(set(params) - loaded)
-        if missing:
-            raise ValueError(f"parameters not in the checkpoint: {missing[:10]} ...")
         return loaded
 
     def _map(self, name: str) -> tuple[str, str | None]:
