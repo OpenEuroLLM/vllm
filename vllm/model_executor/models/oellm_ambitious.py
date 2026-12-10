@@ -2733,10 +2733,13 @@ class OellmAmbitiousForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 f"fp8 experts without their scales (or vice versa): {pending[:4]}"
             )
         refreshed = 0
-        for module in self.modules():
-            refresh = getattr(module, "refresh_derived", None)
-            if refresh is not None:
-                refreshed += int(refresh())
+        # the derived copies were built by a forward under inference mode (inference
+        # tensors): they can only be updated in place inside it
+        with torch.inference_mode():
+            for module in self.modules():
+                refresh = getattr(module, "refresh_derived", None)
+                if refresh is not None:
+                    refreshed += int(refresh())
         loaded = len(self._refit_loaded)
         self._refit_ptrs = None
         self._refit_loaded = set()
