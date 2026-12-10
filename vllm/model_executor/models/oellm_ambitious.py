@@ -20,8 +20,10 @@ the residual read / write of mHC (``residual="mhc"``) or the Linear Depth Memory
   live in the mamba cache (short-conv metadata).
 
 mHC and LDM are per token (no state across tokens). Optional local decode CUDA
-graph islands exclude host lookups and collectives. No speculative decoding or
-prefix caching.
+graph islands exclude host lookups and collectives. Speculative decoding (ngram, or
+any proposer) verifies 1 + k tokens per request: CKDA through the rolling conv update
+and the multi-token recurrence of ``oellm_ckda_spec`` (state slots per draft token),
+Engram through per-token id / conv states in the same slots. No prefix caching.
 """
 
 from __future__ import annotations
@@ -669,6 +671,7 @@ class OellmCKDA(MambaBase, nn.Module):
 
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
+        self.num_spec = vllm_config.num_speculative_tokens
         self.prefix = prefix
         self.kv_cache = (torch.tensor([]), torch.tensor([]))
         _register(prefix, self)
@@ -684,8 +687,15 @@ class OellmCKDA(MambaBase, nn.Module):
         )
 
     def get_state_shape(self):
+        # speculative decoding: the conv window keeps num_spec more columns (vLLM's
+        # rolling spec layout, causal_conv1d_update num_accepted_tokens); the
+        # recurrent state gets 1 + num_spec slots per request (MambaSpec blocks)
         return MambaStateShapeCalculator.kda_state_shape(
-            self.tp, self.num_heads, self.head_dim, conv_kernel_size=self.conv_size
+            self.tp,
+            self.num_heads,
+            self.head_dim,
+            conv_kernel_size=self.conv_size,
+            num_spec=self.num_spec,
         )
 
     # -- forward
@@ -757,8 +767,11 @@ class OellmCKDA(MambaBase, nn.Module):
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
         cs = dict(zip("qkv", conv_state.split([self.lk, self.lk, self.lv], dim=-2)))
+        if m.spec_sequence_masks is not None:
+            return self._forward_spec(
+                q, k, v, g, beta, gate_out, m, conv_state, rec_state, n, t
+            )
         idx = m.non_spec_state_indices_tensor
-        assert m.spec_sequence_masks is None, "speculative decoding is not supported"
         prefill = m.num_prefills > 0
         outs = []
         for name, z in (("q", q), ("k", k), ("v", v)):
@@ -919,6 +932,122 @@ class OellmCKDA(MambaBase, nn.Module):
         )
         rec_state[idx[: final.shape[0]]] = final.to(rec_state.dtype)
         return self._finish(o, v, gate_out, n, t)
+
+    def _forward_spec(self, q, k, v, g, beta, gate_out, m, conv_state, rec_state, n, t):
+        """A step with speculative-decode requests (GDN metadata spec_* fields): their
+        1 + k tokens run the rolling conv update (num_accepted_tokens) and the
+        multi-token recurrence (oellm_ckda_spec: initial state from slot
+        num_accepted - 1, the state after token i into slot i); the other requests of
+        the step (prefills only: vLLM reclassifies plain decodes as prefills next to
+        spec decodes) take the chunk path. Outputs are merged in token order."""
+        from fla.layers.complex_kda_layer import compute_gate
+        from fla.ops.kda import chunk_kda
+
+        from vllm.model_executor.layers.oellm_ckda_spec import ckda_spec_recurrent
+
+        if self.diag_beta_cap1 or self.diag_no_sign or self.forget_offset:
+            raise NotImplementedError("speculative decoding with the CKDA diagnostics")
+        cs = dict(zip("qkv", conv_state.split([self.lk, self.lk, self.lv], dim=-2)))
+        g = g.reshape(1, n, self.nh, self.head_dim)
+        sign, g = compute_gate(self.gate, g, self.A_log, self.dt_bias, self.lower_bound)
+        beta = beta.reshape(1, n, self.nh)
+        all_spec = m.num_prefills == 0 and m.num_decodes == 0
+        si, ni = m.spec_token_indx, m.non_spec_token_indx
+
+        def take(z, ix, dim=0):
+            return z if all_spec else z.index_select(dim, ix)
+
+        sidx = m.spec_state_indices_tensor
+        conv_idx = sidx[:, 0]
+        outs_s = []
+        for name, z in (("q", q), ("k", k), ("v", v)):
+            w = getattr(self, f"{name}_conv1d").weight
+            w = w.view(w.size(0), w.size(2))
+            outs_s.append(
+                causal_conv1d_update(
+                    take(z, si).contiguous(),
+                    cs[name],
+                    w,
+                    None,
+                    activation=self.conv_act[name],
+                    conv_state_indices=conv_idx,
+                    num_accepted_tokens=m.num_accepted_tokens,
+                    query_start_loc=m.spec_query_start_loc,
+                    max_query_len=sidx.size(-1),
+                    validate_data=False,
+                )
+            )
+        ns = outs_s[0].shape[0]
+        qs, ks, vs = (z.reshape(1, ns, self.nh, -1) for z in outs_s)
+        o_s = ckda_spec_recurrent(
+            qs,
+            ks,
+            vs,
+            take(g, si, 1),
+            take(beta, si, 1),
+            None if sign is None else take(sign, si, 1),
+            rec_state,
+            m.spec_query_start_loc,
+            sidx,
+            m.num_accepted_tokens,
+            scale=self.head_dim**-0.5,
+            allow_neg_eigval=self.allow_neg_eigval,
+        )
+        if all_spec:
+            return self._finish(o_s, vs, gate_out, n, t)
+
+        # the prefills of the step (non-spec rows)
+        idx = m.non_spec_state_indices_tensor
+        cu = m.non_spec_query_start_loc
+        outs_p = []
+        for name, z in (("q", q), ("k", k), ("v", v)):
+            w = getattr(self, f"{name}_conv1d").weight
+            w = w.view(w.size(0), w.size(2))
+            outs_p.append(
+                causal_conv1d_fn(
+                    z.index_select(0, ni).transpose(0, 1),
+                    w,
+                    None,
+                    conv_states=cs[name],
+                    query_start_loc=cu,
+                    cache_indices=idx,
+                    has_initial_state=m.has_initial_state,
+                    activation=self.conv_act[name],
+                    metadata=m,
+                ).transpose(0, 1)
+            )
+        npf = outs_p[0].shape[0]
+        qp, kp, vp = (z.reshape(1, npf, self.nh, -1) for z in outs_p)
+        init = rec_state[idx]
+        keep = m.has_initial_state.view(-1, *([1] * (init.dim() - 1)))
+        init = torch.where(keep, init, torch.zeros_like(init))
+        o_p, final = chunk_kda(
+            q=qp,
+            k=kp,
+            v=vp,
+            g=g.index_select(1, ni),
+            beta=beta.index_select(1, ni),
+            sign=None if sign is None else sign.index_select(1, ni),
+            scale=self.head_dim**-0.5,
+            initial_state=init,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=False,
+            use_beta_sigmoid_in_kernel=True,
+            allow_neg_eigval=self.allow_neg_eigval,
+            lower_bound=self.lower_bound,
+            state_v_first=True,
+            cu_seqlens=_cu_long(cu),
+            safe_gate=self.safe_gate,
+        )
+        rec_state[idx[: final.shape[0]]] = final.to(rec_state.dtype)
+        o = o_s.new_empty(1, n, self.nh, self.head_v_dim)
+        o.index_copy_(1, si, o_s)
+        o.index_copy_(1, ni, o_p.to(o.dtype))
+        vv = vs.new_empty(1, n, self.nh, self.head_v_dim)
+        vv.index_copy_(1, si, vs)
+        vv.index_copy_(1, ni, vp)
+        return self._finish(o, vv, gate_out, n, t)
 
     def _decode_cu(self, n: int, device) -> torch.Tensor:
         cache = self.__dict__.setdefault("_cu_cache", {})
@@ -1185,8 +1314,8 @@ class OellmKronLSTM(MambaBase, nn.Module):
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
         cs = dict(zip("qkv", conv_state.split([self.lk, self.lk, self.lv], dim=-2)))
+        assert m.spec_sequence_masks is None, "KronLSTM: no speculative decoding"
         idx = m.non_spec_state_indices_tensor
-        assert m.spec_sequence_masks is None, "speculative decoding is not supported"
         prefill = m.num_prefills > 0
         outs = []
         for name, y in (("q", q), ("k", k), ("v", v)):
@@ -1819,8 +1948,11 @@ class OellmEngram(MambaBase, nn.Module):
         if decode_impl not in ("reference", "batched"):
             raise ValueError(f"Unknown OELLM_ENGRAM_DECODE_IMPL: {decode_impl}")
         self.batched_decode = decode_impl == "batched"
-        if self.batched_decode and vllm_config.speculative_config is not None:
-            raise ValueError("Batched Engram decode requires speculative decoding off")
+        # speculative decoding: the decode rows (1 + k tokens each) take _spec_decode,
+        # batched by construction; every request has 1 + num_spec state slots
+        # (MambaSpec blocks): the step starts from slot num_accepted - 1 and writes the
+        # state after its token i into slot i (the GDN convention)
+        self.num_spec = vllm_config.num_speculative_tokens
         self.host_table: torch.Tensor | None = None
         if self.table_mode != "gpu":
             from vllm.model_executor.model_loader.ep_weight_filter import (
@@ -2179,6 +2311,70 @@ class OellmEngram(MambaBase, nn.Module):
 
         return dot * inv_rms(q, self.hidden_norm.eps) * inv_rms(k, self.key_norm.eps)
 
+    # -- speculative decoding: per-token states in the request's 1 + k slots
+    def _spec_layout(self, m, nd: int, device) -> dict:
+        """Token -> (request row r, position p) for the step's nd decode tokens
+        (graph-safe: no host sync; the tokens past the real ones go to a dummy row R
+        and write the null slot)."""
+        sd = m.state_indices_tensor_d  # [R, 1 + k]
+        R, L = sd.shape
+        qsl = m.query_start_loc_d[: R + 1]
+        acc = m.num_accepted_tokens[:R].long()
+        j = torch.arange(nd, device=device)
+        valid = j < qsl[R]
+        r = torch.bucketize(j, qsl[1:], right=True).clamp_(max=R - 1)
+        p = (j - qsl[r]).clamp_(0, L - 1)
+        init_slot = sd.gather(1, (acc - 1).clamp_(0, L - 1).unsqueeze(1)).squeeze(1)
+        target = torch.where(valid, sd[r, p], torch.zeros_like(sd[r, p]))
+        return {
+            "R": R,
+            "L": L,
+            "r": r,
+            "p": p,
+            "r_put": torch.where(valid, r, torch.full_like(r, R)),
+            "init_slot": init_slot,
+            "target": target,
+        }
+
+    def _spec_rows(self, spec: dict, ids: torch.Tensor, id_state: torch.Tensor):
+        """Table rows / sign rows of the decode tokens; writes their id states."""
+        R, L, r, p = spec["R"], spec["L"], spec["r"], spec["p"]
+        pad_ids = ids.new_zeros(R + 1, L, dtype=torch.long)
+        pad_ids[spec["r_put"], p] = ids.long() + 1
+        hist = id_state[spec["init_slot"]][:, : self.hist].long()
+        full = torch.cat([hist, pad_ids[:R]], dim=1)  # [R, hist + L]
+        win = full.unfold(1, self.hist + 1, 1)  # [R, L, hist + 1]: token p's window
+        flat = win.reshape(R * L, self.hist + 1)
+        tok = r * L + p
+        rows = self._rows_decode(flat, self.hash_mult, self.sizes, self.offsets)[tok]
+        signs = None
+        if self.sign_hash:
+            n = len(self.sizes)
+            signs = self._rows_decode(
+                flat, self.sign_mult, [self.sign_size] * n, [0] * n
+            )[tok]
+        # the id state after token p: the last hist ids up to and including it
+        after = full.unfold(1, self.hist, 1)[r, p + 1]  # [nd, hist]
+        id_state[spec["target"], : self.hist] = after.to(id_state.dtype)
+        return rows, signs
+
+    def _spec_conv(
+        self, spec: dict, v: torch.Tensor, conv_state: torch.Tensor
+    ) -> torch.Tensor:
+        """The dilated causal conv of the decode tokens ``v`` [nd, c]; writes the conv
+        window after each token into its slot."""
+        R, L, r, p = spec["R"], spec["L"], spec["r"], spec["p"]
+        c = v.shape[-1]
+        pad_v = v.new_zeros(R + 1, L, c)
+        pad_v[spec["r_put"], p] = v
+        st = conv_state[spec["init_slot"]][:, :, : self.pad].to(v.dtype)  # [R, c, pad]
+        full = torch.cat([st, pad_v[:R].transpose(1, 2)], dim=-1)  # [R, c, pad + L]
+        conv = F.conv1d(full, self._conv_weight(), groups=c, dilation=self.dilation)
+        out = conv[r, :, p]  # [nd, c]
+        after = full.unfold(2, self.pad, 1)[r, :, p + 1]  # [nd, c, pad]
+        conv_state[spec["target"], :, : self.pad] = after.to(conv_state.dtype)
+        return out
+
     def _norm_gated(self, v: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
         """``conv_norm(alpha_m * v)`` for ``v`` [t, 1, h], ``alpha`` [t, n, 1] (Megatron
         ``EngramLayer._norm_gated``)."""
@@ -2201,6 +2397,7 @@ class OellmEngram(MambaBase, nn.Module):
         m = _layer_metadata(self.prefix)
         ids = self.token_map[input_ids] if self.use_token_map else input_ids
         decode_slots = None
+        spec = None
         nd = 0
         if m is None:  # profile run: one request without history
             spans = [(0, t, None, False)]
@@ -2209,7 +2406,9 @@ class OellmEngram(MambaBase, nn.Module):
             conv_state, id_state = self.kv_cache
             spans = []
             nd = m.num_decode_tokens
-            if nd:
+            if nd and self.num_spec:
+                spec = self._spec_layout(m, nd, ids.device)
+            elif nd:
                 sd = m.state_indices_tensor_d.flatten()
                 if self.batched_decode:
                     decode_slots = sd[:nd]
@@ -2224,6 +2423,11 @@ class OellmEngram(MambaBase, nn.Module):
                     spans.append((qsl[j], qsl[j + 1], sp[j], bool(init[j])))
         n = spans[-1][1] if spans else nd
         rows, signs, new_ids = [], [], []
+        if spec is not None:
+            assert id_state is not None
+            r_dec, s_dec = self._spec_rows(spec, ids[:nd], id_state)
+            rows.append(r_dec)
+            signs.append(s_dec)
         if decode_slots is not None:
             assert id_state is not None
             shifted = torch.cat(
@@ -2286,6 +2490,9 @@ class OellmEngram(MambaBase, nn.Module):
             vv = torch.sigmoid(gate).to(vv.dtype) * vv
             conv_in = vv if self.conv_norm is None else self.conv_norm(vv)
         outs = []
+        if spec is not None:
+            assert conv_state is not None
+            outs.append(self._spec_conv(spec, conv_in[:nd], conv_state))
         if decode_slots is not None:
             assert conv_state is not None and id_state is not None
             c, nst = self._conv_decode(conv_in[:nd], conv_state[decode_slots])
@@ -2669,6 +2876,7 @@ class OellmAmbitiousForCausalLM(nn.Module, HasInnerState, IsHybrid):
             kw.get("num_heads", 16),
             kw.get("head_dim", 128),
             conv_kernel_size=kw.get("conv_size", 4),
+            num_spec=vllm_config.num_speculative_tokens,
         )
 
     @classmethod
