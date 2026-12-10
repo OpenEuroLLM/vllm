@@ -1586,7 +1586,9 @@ class OellmMoE(nn.Module):
             self.__dict__.setdefault("_fp8_scales", {})[base] = sc
             return True
         scale, _ = entry
-        scale.copy_(sc[torch.tensor(ids)].to(scale.device, torch.float32))
+        new = sc[torch.tensor(ids)].to(scale.device, torch.float32)
+        with torch.inference_mode():  # registered by a forward: an inference tensor
+            scale.copy_(new)
         return True
 
     @torch.no_grad()
