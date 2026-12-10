@@ -118,14 +118,17 @@ def _route_kernel(
     s = 1.0 / (1.0 + tl.exp(-x))
     bb = tl.load(bias + e, mask=ok, other=0.0)
     sel = (x - bb) if QUANTILE else (s + bb)
-    sel = tl.where(ok, sel, float("-inf"))
+    # NaN logits (CUDA-graph padding rows, uninitialised capture inputs) must still
+    # give in-range expert ids: NaN never equals the max, so idx would be BE and the
+    # fused MoE would index past its expert map (illegal address)
+    sel = tl.where(ok & (sel == sel), sel, float("-inf"))
     kk = tl.arange(0, BK)
     wv = tl.zeros([BK], dtype=tl.float32)
     iv = tl.zeros([BK], dtype=tl.int32)
     for k in tl.static_range(K):
         best = tl.max(sel, axis=0)
         # lowest index among the maxima (torch.topk on distinct values)
-        idx = tl.min(tl.where(sel == best, e, BE), axis=0)
+        idx = tl.minimum(tl.min(tl.where(sel == best, e, BE), axis=0), E - 1)
         wk = tl.sum(tl.where(e == idx, s, 0.0), axis=0)
         wv = tl.where(kk == k, wk, wv)
         iv = tl.where(kk == k, idx.to(tl.int32), iv)
