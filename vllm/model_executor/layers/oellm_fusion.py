@@ -115,6 +115,33 @@ def _mhc_coeffs(S, PT, C, K: tl.constexpr, NC: tl.constexpr, BLOCK: tl.constexpr
     tl.store(C + t * NC + c, tl.sum(acc, 0).to(C.dtype.element_ty))
 
 
+@triton.jit
+def _mhc_coeffs_rows(
+    S, PT, C, K: tl.constexpr, NC: tl.constexpr, BLOCK: tl.constexpr, TPP: tl.constexpr
+):
+    """_mhc_coeffs with TPP tokens x all NC coefficients per program: the same
+    per-coefficient loop (fp32 lanes over BLOCK-wide chunks, then one tl.sum), so
+    bit-identical to it, but a token row is re-read from L1 instead of one program
+    per (token, coefficient) streaming it from L2 / HBM."""
+    t0 = tl.program_id(0).to(tl.int64) * TPP
+    for i in range(TPP):
+        t = t0 + i
+        for c in range(NC):
+            acc = tl.zeros([BLOCK], dtype=tl.float32)
+            for k0 in range(0, K, BLOCK):
+                k = k0 + tl.arange(0, BLOCK)
+                x = tl.load(S + t * K + k, k < K, 0).to(tl.float32)
+                w = tl.load(PT + c * K + k, k < K, 0).to(tl.float32)
+                acc += x * w
+            tl.store(C + t * NC + c, tl.sum(acc, 0).to(C.dtype.element_ty))
+
+
+# OELLM_MHC_COEFFS_ROWS_MIN: calls with at least this many tokens (prefill chunks) take
+# _mhc_coeffs_rows (bit-identical; 3.3x faster at 2k tokens, 3.5x at 8k on H100; slower
+# than _mhc_coeffs below ~512 tokens). 0 = never.
+_MHC_COEFFS_ROWS_MIN = int(os.environ.get("OELLM_MHC_COEFFS_ROWS_MIN", "512"))
+
+
 _SIDE: dict = {}
 
 
@@ -152,9 +179,14 @@ def mhc_read(
         coeffs = torch.empty(
             (tokens, phi_t.shape[0]), device=streams.device, dtype=streams.dtype
         )
-        _mhc_coeffs[(tokens, phi_t.shape[0])](
-            streams, phi_t, coeffs, n * h, phi_t.shape[0], 2048, num_warps=4
-        )
+        if _MHC_COEFFS_ROWS_MIN and tokens >= _MHC_COEFFS_ROWS_MIN:
+            _mhc_coeffs_rows[(tokens,)](
+                streams, phi_t, coeffs, n * h, phi_t.shape[0], 2048, 1, num_warps=4
+            )
+        else:
+            _mhc_coeffs[(tokens, phi_t.shape[0])](
+                streams, phi_t, coeffs, n * h, phi_t.shape[0], 2048, num_warps=4
+            )
     else:
         coeffs = streams.view(tokens, n * h) @ phi.to(streams.dtype)
     x = torch.empty((tokens, h), device=streams.device, dtype=streams.dtype)
