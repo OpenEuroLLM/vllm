@@ -41,13 +41,13 @@ from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob
+from vllm.model_executor.layers import oellm_routing_replay
 from vllm.outputs import RequestOutput
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import merge_async_iterators
 from vllm.utils.collection_utils import as_list
-from vllm.utils.serial_utils import numpy2base64
 
 logger = init_logger(__name__)
 
@@ -572,11 +572,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 else:
                     logprobs = None
 
-                routed_experts_b64 = (
-                    numpy2base64(output.routed_experts)
-                    if output.routed_experts is not None
-                    else None
-                )
+                # oellm routing replay: sparse rows in threshold mode, else stock
+                routed_experts_b64 = oellm_routing_replay.encode(output.routed_experts)
 
                 choice_data = CompletionResponseChoice(
                     index=len(choices),

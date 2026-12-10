@@ -52,6 +52,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers import oellm_decode_kernels as decode_kernels
+from vllm.model_executor.layers import oellm_routing_replay
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -1589,6 +1590,7 @@ class OellmMoE(nn.Module):
 
     # -- routing (both implementations)
     def _route(self, hidden_states, gating_output, topk, renormalize):
+        oellm_routing_replay.note_margin(self, gating_output, topk)  # RL routing replay
         if _decode_graph_enabled():
             return self.route_graph(
                 lambda logits: self._route_impl(logits, topk), gating_output, key=topk
@@ -1785,6 +1787,7 @@ class OellmMoE(nn.Module):
             register_fp8_w8a16(param.data, sc, self.block)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        oellm_routing_replay.install(self)
         if self.fp8_w8a16 and not self._fp8_done:
             self._to_fp8()
         gate = self.gate
