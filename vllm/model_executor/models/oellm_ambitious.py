@@ -2472,10 +2472,13 @@ class OellmAmbitiousLayer(nn.Module):
                 streams, self.mixer(x, input_ids, streams), pending
             )
         x, pending = self.mhc.read(streams)
-        post, res = pending
-        return self.mhc.write(
-            streams, self._sublayer(x, input_ids), (post, self._gated(res))
-        )
+        if self.res_gate is not None:
+            # a split read (OELLM_DECODE_KERNELS mhc_split) returns (post, res, event):
+            # the side-stream Sinkhorn must finish before rho touches h_res
+            if len(pending) == 3:
+                torch.cuda.current_stream().wait_event(pending[2])
+            pending = (pending[0], self._gated(pending[1]))
+        return self.mhc.write(streams, self._sublayer(x, input_ids), pending)
 
 
 class OellmEmbedNorm(nn.Module):
