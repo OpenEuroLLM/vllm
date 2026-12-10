@@ -23,7 +23,12 @@ mHC and LDM are per token (no state across tokens). Optional local decode CUDA
 graph islands exclude host lookups and collectives. Speculative decoding (ngram, or
 any proposer) verifies 1 + k tokens per request: CKDA through the rolling conv update
 and the multi-token recurrence of ``oellm_ckda_spec`` (state slots per draft token),
-Engram through per-token id / conv states in the same slots. No prefix caching.
+Engram through per-token id / conv states in the same slots. Prefix caching works
+through vLLM's mamba_cache_mode "align" (the default when prefix caching is on): the
+CKDA recurrent + conv states and the Engram id history + conv window are checkpointed
+at block-aligned positions (block 544 on the 84B) and restored on a hit; a hit
+recomputes the tokens after the last checkpoint (exact, see
+docs/nucleus_hybrid_posttraining/prefix_caching.md in the autoexp repo).
 """
 
 from __future__ import annotations
