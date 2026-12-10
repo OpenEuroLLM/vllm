@@ -80,7 +80,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
-from .interfaces import HasInnerState, IsHybrid
+from .interfaces import EagleModelMixin, HasInnerState, IsHybrid, SupportsEagle3
 from .utils import make_empty_intermediate_tensors_factory
 
 
@@ -2706,10 +2706,14 @@ class OellmEmbedNorm(nn.Module):
         )
 
 
-class OellmAmbitiousModel(nn.Module):
+class OellmAmbitiousModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
+        # EAGLE-3 / DFlash drafters (and extract_hidden_states): the residual stream
+        # entering these layers (mHC: the streams' mean; LDM: x + r) as aux outputs
+        self.start_layer = 0
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
         self.graph_max_rows = vllm_config.scheduler_config.max_num_seqs
         self.config = config
         self.embed_tokens = VocabParallelEmbedding(
@@ -2791,9 +2795,18 @@ class OellmAmbitiousModel(nn.Module):
                 meta is None or (meta.num_prefills == 0 and meta.num_decode_tokens > 0)
             )
         )
-        for layer in self.layers:
+        aux: list[torch.Tensor] = []
+        for i, layer in enumerate(self.layers):
+            if i in self.aux_hidden_state_layers:
+                aux.append(
+                    streams[0] + streams[1] if self.ldm else streams.mean(dim=-2)
+                )
             streams = layer(streams, input_ids)
         h = streams[0] + streams[1] if self.ldm else streams.mean(dim=-2)
+        if len(self.layers) in self.aux_hidden_state_layers:
+            aux.append(h)
+        if aux:
+            return self.norm(h), aux
         return self.norm(h)
 
 
@@ -2825,7 +2838,7 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
 }
 
 
-class OellmAmbitiousForCausalLM(nn.Module, HasInnerState, IsHybrid):
+class OellmAmbitiousForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsEagle3):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -2885,7 +2898,10 @@ class OellmAmbitiousForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
     # -- weights: the export's names, mapped onto the TP-sharded modules
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loaded = self._load(weights, refit=False)
+        # mtp.*: the MTP drafter's tensors (oellm_ambitious_mtp loads them)
+        loaded = self._load(
+            ((n, w) for n, w in weights if not n.startswith("mtp.")), refit=False
+        )
         params = dict(self.named_parameters())
         missing = sorted(set(params) - loaded)
         if missing:

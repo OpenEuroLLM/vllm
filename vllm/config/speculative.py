@@ -63,6 +63,7 @@ MTPModelTypes = Literal[
     "gemma4_mtp",
     "inkling_mtp",
     "glm5_next_mtp",
+    "oellm_ambitious_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
@@ -833,6 +834,18 @@ class SpeculativeConfig:
             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)
             hf_config.update(
                 {"n_predict": n_predict, "architectures": ["NemotronHMTPModel"]}
+            )
+
+        if hf_config.model_type == "oellm_ambitious" and getattr(
+            hf_config, "mtp_num_layers", None
+        ):
+            hf_config.model_type = "oellm_ambitious_mtp"
+        if hf_config.model_type == "oellm_ambitious_mtp":
+            hf_config.update(
+                {
+                    "n_predict": int(hf_config.mtp_num_layers),
+                    "architectures": ["OellmAmbitiousMTP"],
+                }
             )
 
         if hf_config.model_type == "qwen3_next":
