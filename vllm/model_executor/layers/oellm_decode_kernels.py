@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused small-op chains of the ambitious model (``OELLM_DECODE_KERNELS=triton``).
+"""Fused small-op chains of the ambitious model -- the default serving path.
 
 At decode the model's time goes into thousands of tiny elementwise launches
 (experiment 012: ~5,200 kernels per step). Each function here replaces one chain:
@@ -21,10 +21,16 @@ from vllm.triton_utils import tl, triton
 
 
 def enabled(name: str | None = None) -> bool:
-    """``OELLM_DECODE_KERNELS=triton``; ``OELLM_DECODE_KERNELS_OFF``: comma-separated
-    parts kept on the reference path (engram_hash, route, swiglu, ckda_proj,
-    o_norm, ckda_inplace, mhc_split, mhc_coeffs)."""
-    if os.environ.get("OELLM_DECODE_KERNELS", "reference") != "triton":
+    """Fused kernels are the default; ``OELLM_DECODE_KERNELS=reference`` selects the
+    vanilla-torch chain (the reference numerics -- for implementation checks, parity
+    tests and numerics A/B, never for serving). ``OELLM_DECODE_KERNELS_OFF``:
+    comma-separated parts kept on the reference path (engram_hash, route, swiglu,
+    ckda_proj, o_norm, ckda_inplace, mhc_split, mhc_coeffs).
+
+    Every Triton launch is guarded by an ``is_cuda`` check at its call site, so a CPU
+    or non-CUDA run falls back to the reference path on its own.
+    """
+    if os.environ.get("OELLM_DECODE_KERNELS", "triton") != "triton":
         return False
     return name is None or name not in os.environ.get(
         "OELLM_DECODE_KERNELS_OFF", ""
