@@ -603,6 +603,11 @@ class Worker(WorkerBase):
                 self.device,
                 self.model_runner.get_model(),
             )
+            # engines that refit the spec-decode drafter inside the main session
+            # (oellm_engine: mtp.* -> the MTP drafter)
+            attach = getattr(self.weight_transfer_engine, "attach_draft_model", None)
+            if callable(attach):
+                attach(self.get_draft_model)
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain

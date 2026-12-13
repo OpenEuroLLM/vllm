@@ -20,10 +20,20 @@ storage and rebuild the derived copies in place. Two transports:
   same handshake and trainer engine; only the apply step differs.
 - ``oellm_disk``: safetensors files written by the trainer to a shared file system;
   the update info names the directory (and optionally the files). No process group.
+
+MTP drafter (speculative decoding with ``method: mtp``): the drafter is a separate
+module of the spec-decode proposer. The worker hands the engine a getter for it
+(``attach_draft_model``); within the same update session the ``mtp.*`` tensors go to the
+drafter's in-place refit, and the drafter's own copies of target tensors (the embedding
+norm, the LDM boundary; the embedding and the output head are shared with the target)
+are refit from the target's names as well. Without a drafter, ``mtp.*`` tensors are
+skipped with a warning. The stock separate draft session (``start_draft_weight_update``)
+is not supported by these engines.
 """
 
 import json
 import os
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -54,24 +64,86 @@ def _refit_model(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
-class OellmNCCLWeightTransferEngine(NCCLWeightTransferEngine):
+class _OellmRefitRouter:
+    """The in-place refit of the target and, when the server runs MTP speculative
+    decoding, of its drafter: ``mtp.*`` -> drafter, the rest -> target (+ the drafter's
+    unshared copies of target tensors)."""
+
+    # the oellm engines route mtp.* inside the main session instead
+    supports_draft_weight_update = False
+
+    def _init_router(self, model) -> None:
+        self.refit_model = _refit_model(model)
+        self._draft_getter: Callable[[], Any] | None = None
+        self._draft = None  # the drafter of the active session (None: no MTP drafter)
+        self._draft_shared: set[str] = set()
+        self._mtp_skipped = 0
+
+    def attach_draft_model(self, getter: Callable[[], Any]) -> None:
+        """``getter()`` -> the spec-decode drafter module (or None); resolved at the
+        start of every update session (the proposer may wrap / build it late)."""
+        self._draft_getter = getter
+
+    def _resolve_draft(self):
+        draft = self._draft_getter() if self._draft_getter is not None else None
+        if draft is None or not callable(getattr(draft, "refit_weights", None)):
+            return None
+        return _refit_model(draft)
+
+    def start_weight_update(self) -> None:
+        self.refit_model.begin_refit()
+        self._draft = self._resolve_draft()
+        self._mtp_skipped = 0
+        if self._draft is not None:
+            self._draft.begin_refit()
+            self._draft_shared = set(
+                self._draft.refit_names_from_target(self.refit_model)
+            )
+
+    def refit_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        main: list[tuple[str, torch.Tensor]] = []
+        draft: list[tuple[str, torch.Tensor]] = []
+        for name, w in weights:
+            if name.startswith("mtp."):
+                if self._draft is not None:
+                    draft.append((name, w))
+                else:
+                    self._mtp_skipped += 1
+                continue
+            main.append((name, w))
+            if self._draft is not None and name in self._draft_shared:
+                draft.append((name, w))
+        loaded = self.refit_model.refit_weights(main) if main else set()
+        if draft:
+            assert self._draft is not None
+            loaded |= {"draft:" + n for n in self._draft.refit_weights(draft)}
+        return loaded
+
+    def finish_weight_update(self) -> None:
+        summary = self.refit_model.finish_refit()
+        if self._draft is not None:
+            summary = {**summary, "draft": self._draft.finish_refit()}
+        if self._mtp_skipped:
+            summary = {**summary, "mtp_skipped": self._mtp_skipped}
+            logger.warning(
+                "oellm refit: %d mtp.* tensors skipped (no MTP drafter here)",
+                self._mtp_skipped,
+            )
+        self._draft = None
+        logger.info("oellm refit finished: %s", summary)
+
+
+class OellmNCCLWeightTransferEngine(_OellmRefitRouter, NCCLWeightTransferEngine):
     """The dense NCCL broadcast, applied by the model's in-place refit."""
 
     def __init__(self, config, vllm_config, device, model) -> None:
         super().__init__(config, vllm_config, device, model)
-        self.refit_model = _refit_model(model)
-
-    def start_weight_update(self) -> None:
-        self.refit_model.begin_refit()
-
-    def finish_weight_update(self) -> None:
-        summary = self.refit_model.finish_refit()
-        logger.info("oellm refit finished: %s", summary)
+        self._init_router(model)
 
     def receive_weights(self, update_info) -> None:
         # the stock receive with model.load_weights swapped for the refit
         load = self.model.load_weights
-        self.model.load_weights = self.refit_model.refit_weights
+        self.model.load_weights = self.refit_weights
         try:
             super().receive_weights(update_info)
         finally:
@@ -107,7 +179,7 @@ def _disk_files(info: OellmDiskWeightTransferUpdateInfo) -> list[str]:
     return [os.path.join(info.path, n) for n in names]
 
 
-class OellmDiskWeightTransferEngine(WeightTransferEngine):
+class OellmDiskWeightTransferEngine(_OellmRefitRouter, WeightTransferEngine):
     """Refit from safetensors files the trainer wrote (one tensor at a time)."""
 
     init_info_cls = OellmDiskWeightTransferInitInfo
@@ -115,17 +187,10 @@ class OellmDiskWeightTransferEngine(WeightTransferEngine):
 
     def __init__(self, config, vllm_config, device, model) -> None:
         super().__init__(config, vllm_config, device, model)
-        self.refit_model = _refit_model(model)
+        self._init_router(model)
 
     def init_transfer_engine(self, init_info) -> None:
         pass
-
-    def start_weight_update(self) -> None:
-        self.refit_model.begin_refit()
-
-    def finish_weight_update(self) -> None:
-        summary = self.refit_model.finish_refit()
-        logger.info("oellm disk refit finished: %s", summary)
 
     def receive_weights(self, update_info: OellmDiskWeightTransferUpdateInfo) -> None:
         from safetensors import safe_open
@@ -134,7 +199,7 @@ class OellmDiskWeightTransferEngine(WeightTransferEngine):
         for path in _disk_files(update_info):
             with safe_open(path, framework="pt", device=str(self.device)) as f:
                 for key in f.keys():  # noqa: SIM118 (safe_open has no __iter__)
-                    self.refit_model.refit_weights([(key, f.get_tensor(key))])
+                    self.refit_weights([(key, f.get_tensor(key))])
                     n += 1
         logger.info("oellm disk refit: %d tensors from %s", n, update_info.path)
 

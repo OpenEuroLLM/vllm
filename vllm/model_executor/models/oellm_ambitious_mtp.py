@@ -26,8 +26,12 @@ layers, not mamba state. Expected export fields (``config.json``):
 The embedding and the output head are the target's (the proposer shares them).
 No production checkpoint has MTP yet: this is the inference side, tested with a
 randomly initialised head on a tiny export
-(``scripts/posttrain/infer/make_spec_tiny.py``). An RL refit does not update the
-drafter (stale drafts lower the acceptance only; verification is exact).
+(``scripts/posttrain/infer/make_spec_tiny.py``).
+
+RL refit: ``begin_refit`` / ``refit_weights`` / ``finish_refit`` as in the target
+(copies into the existing storage, derived copies rebuilt in place for CUDA graphs).
+The oellm weight-transfer engines send the pushed ``mtp.*`` tensors here, plus the
+target tensors the drafter holds its own copy of (``refit_names_from_target``).
 """
 
 from __future__ import annotations
@@ -174,6 +178,10 @@ class OellmAmbitiousMTP(nn.Module):
     # the target's weight-name mapping and loader (block kinds from self.config)
     _map = OellmAmbitiousForCausalLM._map
     _load = OellmAmbitiousForCausalLM._load
+    # in-place refit (RL): the target's, over this module's parameters
+    _refit_ptrs = None
+    begin_refit = OellmAmbitiousForCausalLM.begin_refit
+    finish_refit = OellmAmbitiousForCausalLM.finish_refit
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -212,27 +220,48 @@ class OellmAmbitiousMTP(nn.Module):
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        keep = {
-            "model.embed_tokens.weight",
-            "lm_head.weight",
-            "model.embed_norm.weight",
+    def _outer_names(self) -> set[str]:
+        """Parameters named like the target's (embedding, its norm, the LDM boundary,
+        the output head): loaded from the target's tensors of the export."""
+        return {
+            n for n in dict(self.named_parameters()) if not n.startswith("model.mtp")
         }
 
+    def _ours(self, weights, keep: set[str]):
+        """Export names -> this module's names: ``mtp.layers.<d>.blocks.<j>.<tail>`` ->
+        ``model.mtp_blocks.<n + d * nb + j>.<tail>``, ``mtp.*`` -> ``model.mtp.*``, the
+        names in ``keep`` as they are; the rest is dropped."""
         first, nb = self.config.mtp_first_layer, self.model.blocks_per_depth
+        for name, w in weights:
+            m = re.match(r"mtp\.layers\.(\d+)\.blocks\.(\d+)\.(.*)", name)
+            if m:
+                i = first + int(m.group(1)) * nb + int(m.group(2))
+                yield f"model.mtp_blocks.{i}.{m.group(3)}", w
+            elif name.startswith("mtp."):
+                yield "model." + name, w
+            elif name in keep:
+                yield name, w
 
-        def ours(ws):
-            for name, w in ws:
-                m = re.match(r"mtp\.layers\.(\d+)\.blocks\.(\d+)\.(.*)", name)
-                if m:  # -> model.mtp_blocks.<n + d * nb + j>.<tail>
-                    i = first + int(m.group(1)) * nb + int(m.group(2))
-                    yield f"model.mtp_blocks.{i}.{m.group(3)}", w
-                elif name.startswith("mtp."):
-                    yield "model." + name, w
-                elif name in keep:
-                    yield name, w
+    def refit_names_from_target(self, target: nn.Module) -> set[str]:
+        """The target tensor names whose drafter copy is a separate parameter (not
+        shared with the target by the proposer, unlike the embedding / output head)."""
+        tp = dict(target.named_parameters())
+        return {
+            n
+            for n, p in self.named_parameters()
+            if not n.startswith("model.mtp") and tp.get(n) is not p
+        }
 
-        loaded = self._load(ours(weights), refit=False)
+    @torch.no_grad()
+    def refit_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if getattr(self, "_refit_ptrs", None) is None:
+            self.begin_refit()
+        loaded = self._load(self._ours(weights, self._outer_names()), refit=True)
+        self._refit_loaded |= loaded
+        return loaded
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = self._load(self._ours(weights, self._outer_names()), refit=False)
         if self.config.tie_word_embeddings:
             loaded.add("lm_head.weight")
         missing = sorted(set(dict(self.named_parameters())) - loaded)
