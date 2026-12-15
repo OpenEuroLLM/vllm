@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from pydantic import Field, field_validator
@@ -9,8 +10,15 @@ from vllm.config.utils import config
 from vllm.logger import init_logger
 from vllm.utils.hashing import safe_hash
 
-DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS = 8
-DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE = 16 * 1024 * 1024
+# The prefetch pool is the only parallel reader in the default loader; on a parallel file system with a cold page
+# cache the single-stream rate was 126 MB/s and 48 shards took 12 minutes (MN5, 2026-12-15). Both are tunable
+# from the environment so a deployment can widen the pool without patching the wheel.
+DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS = int(
+    os.environ.get("VLLM_SAFETENSORS_PREFETCH_THREADS", "8")
+)
+DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE = int(
+    float(os.environ.get("VLLM_SAFETENSORS_PREFETCH_BLOCK_MB", "16")) * 1024 * 1024
+)
 SafetensorsLoadStrategy: TypeAlias = Literal["lazy", "eager", "prefetch", "torchao"]
 
 if TYPE_CHECKING:
