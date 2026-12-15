@@ -107,7 +107,11 @@ from vllm.version import __version__ as VLLM_VERSION
 logger = init_logger(__name__)
 
 
-HANDSHAKE_TIMEOUT_MINS = 5
+# A headless DP rank registers with the front-end and waits for the init message. Loading a 510 GB teacher takes
+# longer than 5 minutes on a cold parallel file system, so the peer ranks died with "Did not receive response from
+# front-end process within 5 minutes" and only the head node's ranks joined the store ("4/8 clients joined",
+# measured 2026-12-15). Tunable so a deployment with slow weight loading can wait.
+HANDSHAKE_TIMEOUT_MINS = int(os.environ.get("VLLM_HANDSHAKE_TIMEOUT_MINS", "5"))
 
 _R = TypeVar("_R")  # Return type for collective_rpc
 
