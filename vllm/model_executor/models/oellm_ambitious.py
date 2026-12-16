@@ -1638,6 +1638,21 @@ class OellmMoE(nn.Module):
                     self.register_buffer(f"_fp4_{name}_g", w.g, persistent=False)
         assert set(self._fp4) == {"gate_up_proj", "down_proj"}, sorted(self._fp4)
 
+    def _check_fp4(self) -> None:
+        """The FusedMoE parameters must still be the registered placeholders (a backend
+        that rebinds or copies them would silently run on zeros)."""
+        from vllm.model_executor.layers.fused_moe.fused_moe import _FP4_W4A16
+
+        for n, p in self.experts.named_parameters():
+            if (n.endswith("w13_weight") or n.endswith("w2_weight")) and (
+                p.data_ptr() not in _FP4_W4A16 or p.stride(0) != 0
+            ):
+                raise RuntimeError(
+                    f"OELLM_MOE_FP4: {n} is no longer the FP4 placeholder "
+                    f"(stride {p.stride()}): the MoE backend rebound it"
+                )
+        self._fp4_checked = True
+
     def _fp4_pairs(self) -> list[tuple[int, int]]:
         """(global, local) ids of this rank's experts."""
         mapping = getattr(
@@ -1878,6 +1893,8 @@ class OellmMoE(nn.Module):
         oellm_routing_replay.install(self)
         if self.fp8_w8a16 and not self._fp8_done:
             self._to_fp8()
+        if self.fp4 is not None and not self.__dict__.get("_fp4_checked"):
+            self._check_fp4()
         gate = self.gate
         if decode_kernels.enabled() and gate.dtype != torch.float32:
             if getattr(self, "_gate_f32", None) is None:
