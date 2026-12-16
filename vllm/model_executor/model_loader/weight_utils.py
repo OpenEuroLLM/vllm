@@ -1076,6 +1076,40 @@ def _prefetch_all_checkpoints(
     threading.Thread(target=_run_prefetch, daemon=True).start()
 
 
+def _files_without_engram_only(files: list[str]) -> list[str]:
+    """The checkpoint files that do not consist solely of Engram tables.
+
+    Engram tables are copied into pinned host memory by the Engram path itself (one reader per node), so they do
+    not need to sit in the page cache as model weights. DeepSeek-V4.1-Flash is 510 GB, of which two shards of
+    101.5 GB are Engram-only: the remaining 307 GB fit in the node's RAM, the whole checkpoint does not.
+    """
+    import json
+
+    index = None
+    for f in files:
+        candidate = os.path.join(os.path.dirname(f), "model.safetensors.index.json")
+        if os.path.exists(candidate):
+            index = candidate
+            break
+    if index is None:
+        return list(files)
+    try:
+        with open(index) as fh:
+            weight_map = json.load(fh).get("weight_map") or {}
+    except (OSError, ValueError):
+        return list(files)
+    by_file: dict[str, list[str]] = {}
+    for name, path in weight_map.items():
+        by_file.setdefault(os.path.basename(str(path)), []).append(name)
+    out = []
+    for f in files:
+        names = by_file.get(os.path.basename(f))
+        if names and all("engram" in name for name in names):
+            continue
+        out.append(f)
+    return out
+
+
 def safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1160,12 +1194,30 @@ def safetensors_weights_iterator(
     # shards); vLLM's per-file prefetch is then not needed.
     from vllm.model_executor.model_loader import oellm_prefetch
 
+    # The whole checkpoint must fit in the page cache for the parallel prefetch; when it does not, prefetch the
+    # subset that does. Engram-only shards are excluded: their bytes are staged into pinned host memory by the
+    # Engram path, and they are the reason DeepSeek-V4.1 (510 GB) exceeds a 437 GB node.
+    prefetch_files = sorted_files
+    prefetch_fits = fits_in_ram
+    if not prefetch_fits:
+        rest = _files_without_engram_only(sorted_files)
+        if rest and len(rest) < len(sorted_files):
+            rest_bytes = _get_checkpoints_size_bytes(rest)
+            if rest_bytes <= (ram_threshold_pct / 100.0) * avail_bytes:
+                prefetch_files, prefetch_fits = rest, True
+                logger.info_once(
+                    "Prefetching %d of %d shards (%.2f GiB); the Engram-only shards are staged separately.",
+                    len(rest),
+                    len(sorted_files),
+                    rest_bytes / 1024**3,
+                )
+
     if (
         safetensors_load_strategy in (None, "prefetch")
-        and fits_in_ram
+        and prefetch_fits
         and oellm_prefetch.enabled(fs_type)
     ):
-        oellm_prefetch.prefetch_checkpoint_parallel(sorted_files)
+        oellm_prefetch.prefetch_checkpoint_parallel(prefetch_files)
         should_prefetch = False
 
     if should_prefetch:
