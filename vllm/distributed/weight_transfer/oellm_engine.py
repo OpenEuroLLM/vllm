@@ -77,16 +77,20 @@ DRAFT_PREFIXES = ("mtp.", "dspark.")
 
 class _DraftCheckpointRefit:
     """In-place refit of a drafter without its own refit API (DFlash / DSpark):
-    ``dspark.<name>`` -> ``load_weights([(name, w)])`` (the loader copies into the
-    existing parameters), then the derived fused buffers are rebuilt into their
-    existing storage."""
+    ``dspark.<name>`` tensors are collected during the session and loaded at its end
+    with one ``load_weights`` call (the checkpoint loader validates the set as a whole,
+    e.g. a reduced-vocabulary DSpark needs its lm_head in the same call); the loader
+    copies into the existing parameters. ``load_weights`` also rebuilds the fused
+    context-KV buffers as new tensors: their values are copied back into the original
+    storage (captured by the CUDA graphs) and the original tensors restored."""
 
     PREFIX = "dspark."
+    BUFFERS = ("_fused_kv_weight", "_fused_kv_bias", "_k_norm_weights")
 
     def __init__(self, draft: torch.nn.Module) -> None:
         self.draft = draft
         self._ptrs: dict[str, int] | None = None
-        self._n = 0
+        self._pending: list[tuple[str, torch.Tensor]] = []
 
     @staticmethod
     def supports(draft) -> bool:
@@ -97,51 +101,48 @@ class _DraftCheckpointRefit:
 
     def begin_refit(self) -> None:
         self._ptrs = {n: p.data_ptr() for n, p in self.draft.named_parameters()}
-        self._n = 0
+        self._pending = []
 
     def refit_names_from_target(self, target) -> set[str]:
-        return (
-            set()
-        )  # the embedding / output head it shares are the target's own tensors
+        return set()  # its shared embedding / output head are the target's tensors
 
-    @torch.no_grad()
     def refit_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if self._ptrs is None:
             self.begin_refit()
         ours = [
-            (n[len(self.PREFIX) :], w) for n, w in weights if n.startswith(self.PREFIX)
+            (n[len(self.PREFIX) :], w.clone())
+            for n, w in weights
+            if n.startswith(self.PREFIX)
         ]
-        if not ours:
-            return set()
-        self._n += len(ours)
-        self.draft.load_weights(ours)
+        self._pending += ours
         return {n for n, _ in ours}
 
     @torch.no_grad()
     def finish_refit(self) -> dict[str, Any]:
-        moved = [
-            n
-            for n, p in self.draft.named_parameters()
-            if self._ptrs is not None and self._ptrs.get(n) not in (None, p.data_ptr())
-        ]
         m = self.draft.model
-        layers = [layer.self_attn for layer in getattr(m, "layers", [])]
+        old = {k: getattr(m, k, None) for k in self.BUFFERS}
+        n = len(self._pending)
+        if self._pending:
+            self.draft.load_weights(self._pending)
+        self._pending = []
         refreshed = []
-        fused = getattr(m, "_fused_kv_weight", None)
-        if fused is not None and layers:
-            fused.copy_(torch.cat([a.qkv_proj.weight[a.q_size :] for a in layers], 0))
-            refreshed.append("fused_kv_weight")
-            bias = getattr(m, "_fused_kv_bias", None)
-            if bias is not None:
-                bias.copy_(torch.cat([a.qkv_proj.bias[a.q_size :] for a in layers], 0))
-        knorm = getattr(m, "_k_norm_weights", None)
-        if knorm is not None and layers:
-            knorm.copy_(torch.stack([a.k_norm.weight.data for a in layers], 0))
-            refreshed.append("k_norm_weights")
+        for k, t in old.items():
+            new = getattr(m, k, None)
+            if t is None or new is None or new is t:
+                continue
+            t.copy_(new)
+            setattr(m, k, t)
+            refreshed.append(k)
+        moved = [
+            name
+            for name, p in self.draft.named_parameters()
+            if self._ptrs is not None
+            and self._ptrs.get(name) not in (None, p.data_ptr())
+        ]
         self._ptrs = None
         if moved:
             raise RuntimeError(f"drafter refit moved parameter storage: {moved[:5]}")
-        return {"tensors": self._n, "refreshed": refreshed}
+        return {"tensors": n, "refreshed": refreshed}
 
 
 class _OellmRefitRouter:
