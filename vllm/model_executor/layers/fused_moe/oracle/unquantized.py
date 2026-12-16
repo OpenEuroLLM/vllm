@@ -497,6 +497,12 @@ def convert_to_unquantized_kernel_format(
     ):
         # Skip .contiguous(): it would undo the ROCm MoE weight padding.
         return w13_weight, w2_weight
+    from vllm.model_executor.layers.fused_moe.fused_moe import _FP4_W4A16
+
+    if w13_weight.data_ptr() in _FP4_W4A16:
+        # oellm FP4 experts: zero-stride placeholders of packed stacks (.contiguous()
+        # would materialize the bf16 size)
+        return w13_weight, w2_weight
     return w13_weight.contiguous(), w2_weight.contiguous()
 
 
