@@ -37,6 +37,7 @@ chunk-by-chunk while an n-gram at position ``p`` needs the token ids at
 import ctypes
 import mmap
 import os
+import time
 import tempfile
 import weakref
 from contextlib import ExitStack
@@ -769,6 +770,119 @@ def gather_engram_hashes(
     return dp_group.all_gather(hash_ids, dim=0)
 
 
+_STAGE_CHUNK = 64 << 20
+_STAGE_ENABLED = os.environ.get("OELLM_ENGRAM_STAGE", "1").strip().lower() not in (
+    "0",
+    "off",
+    "false",
+    "no",
+)
+
+
+def _safetensors_tensor_range(checkpoint: str, name: str) -> tuple[str, int, int] | None:
+    """(file, byte offset, nbytes) of ``name`` inside a sharded safetensors checkpoint.
+
+    Uses ``model.safetensors.index.json`` for the file and the safetensors header for the data offsets, so the
+    bytes can be read with large ``pread`` calls instead of touching the mapping tensor by tensor.
+    """
+    import json
+    import struct
+
+    index = os.path.join(checkpoint, "model.safetensors.index.json")
+    try:
+        with open(index) as fh:
+            files = json.load(fh).get("weight_map") or {}
+    except (OSError, ValueError):
+        return None
+    shard = files.get(name) or files.get(name.replace("embed_tokens.", "embed."))
+    if not shard:
+        return None
+    path = os.path.join(checkpoint, os.path.basename(str(shard)))
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        head = os.pread(fd, 8, 0)
+        if len(head) != 8:
+            return None
+        (hlen,) = struct.unpack("<Q", head)
+        header = json.loads(os.pread(fd, hlen, 8))
+    finally:
+        os.close(fd)
+    entry = header.get(name) or header.get(name.replace("embed_tokens.", "embed."))
+    if not isinstance(entry, dict) or "data_offsets" not in entry:
+        return None
+    start, end = entry["data_offsets"]
+    return path, 8 + hlen + int(start), int(end) - int(start)
+
+
+def _stage_range(src: str, src_off: int, nbytes: int, dst_path: str, dst_off: int) -> None:
+    """Copy ``nbytes`` from ``src`` at ``src_off`` into ``dst_path`` at ``dst_off`` in large chunks.
+
+    Measured on MN5: 64 MiB ``pread``/``pwrite`` runs at ~3.4 GB/s, while copying through the safetensors mapping
+    tensor touches 4 KB pages and reaches ~0.73 GB/s warm (and ~40 MB/s cold).
+    """
+    fd_src = os.open(src, os.O_RDONLY)
+    fd_dst = os.open(dst_path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        off = 0
+        while off < nbytes:
+            want = min(_STAGE_CHUNK, nbytes - off)
+            buf = os.pread(fd_src, want, src_off + off)
+            if not buf:
+                raise EOFError(f"{src}: short read at {src_off + off}")
+            os.pwrite(fd_dst, buf, dst_off + off)
+            off += len(buf)
+    finally:
+        os.close(fd_src)
+        os.close(fd_dst)
+
+
+def _stage_into_tensor(src: str, src_off: int, nbytes: int, dst: torch.Tensor, dst_off: int = 0) -> None:
+    """Read ``nbytes`` from ``src`` at ``src_off`` straight into ``dst`` (pinned CPU tensor) at ``dst_off``.
+
+    ``os.preadv`` writes into a writable memoryview of the tensor, so there is no intermediate buffer and no copy
+    through the safetensors mapping. Measured on MN5: ~3.4 GB/s per stream vs ~0.73 GB/s warm for the tensor copy.
+    """
+    import numpy as np
+
+    arr = dst.view(torch.uint8).reshape(-1).numpy()
+    mv = memoryview(arr)
+    fd = os.open(src, os.O_RDONLY)
+    try:
+        off = 0
+        while off < nbytes:
+            want = min(_STAGE_CHUNK, nbytes - off)
+            got = os.preadv(fd, [mv[dst_off + off : dst_off + off + want]], src_off + off)
+            if got <= 0:
+                raise EOFError(f"{src}: short read at {src_off + off}")
+            off += got
+    finally:
+        os.close(fd)
+
+
+def _matches_staged(param: torch.nn.Parameter, loaded_weight: torch.Tensor) -> bool:
+    """Sample-compare the staged param with the checkpoint tensor (first and last 64k rows).
+
+    A mismatch means the staged bytes are wrong, so the normal loader must copy again. The sample is cheap
+    (128k rows) and catches a wrong offset, row stride or dtype.
+    """
+    src = loaded_weight
+    if src.dtype == torch.float8_e8m0fnu:
+        src = src.view(torch.uint8)
+    try:
+        part = src.narrow(0, param.engram_vocab_start, param.shape[0])
+    except (RuntimeError, IndexError):
+        return False
+    n = min(64 * 1024, part.shape[0])
+    if n <= 0:
+        return False
+    return bool(
+        torch.equal(param.data[:n], part[:n]) and torch.equal(param.data[-n:], part[-n:])
+    )
+
+
 class DPSharedEngramStorage:
     """Registered host weights shared by a node-local DP group with one writer."""
 
@@ -777,12 +891,13 @@ class DPSharedEngramStorage:
     ) -> None:
         self.group = group
         weight_bytes = num_rows * dim
-        storage = self._allocate(weight_bytes + weight_bytes // block_size)
+        storage, self.path = self._allocate(weight_bytes + weight_bytes // block_size)
+        self._preloaded = False
         self.weight = storage[:weight_bytes].view(torch.float8_e4m3fn).view(-1, dim)
         self.weight_scale_inv = storage[weight_bytes:].view(-1, dim // block_size)
         self._views: tuple[torch.Tensor, torch.Tensor] | None = None
 
-    def _allocate(self, num_bytes: int) -> torch.Tensor:
+    def _allocate(self, num_bytes: int) -> tuple[torch.Tensor, str]:
         """Map and register one physical allocation across a node-local DP group."""
         group = self.group
         with ExitStack() as stack:
@@ -838,7 +953,7 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
-            return tensor
+            return tensor, path
 
     @staticmethod
     def _unregister(mapping: mmap.mmap, pointer: int) -> None:
@@ -848,11 +963,55 @@ class DPSharedEngramStorage:
         if result.value != 0:
             logger.warning("Engram cudaHostUnregister failed: %s", result)
 
+    def stage(
+        self,
+        checkpoint: str,
+        weight_name: str,
+        scale_name: str,
+        vocab_start: int,
+        rows: int,
+    ) -> bool:
+        """Stage this rank's row range straight from the checkpoint into the shared mapping.
+
+        Only the writer rank copies; the other ranks map the same pages. Returns False (and leaves the normal
+        weight loader to do the copy) when the byte ranges cannot be resolved.
+        """
+        if not _STAGE_ENABLED or self.group.rank_in_group != 0:
+            return False
+        weight = _safetensors_tensor_range(checkpoint, weight_name)
+        scale = _safetensors_tensor_range(checkpoint, scale_name)
+        if weight is None or scale is None:
+            logger.info("Engram staging: cannot resolve %s / %s in %s",
+                        weight_name, scale_name, checkpoint)
+            return False
+        weight_row = self.weight.stride(0) * self.weight.element_size()
+        scale_row = self.weight_scale_inv.stride(0) * self.weight_scale_inv.element_size()
+        weight_bytes = self.weight.numel() * self.weight.element_size()
+        started = time.perf_counter()
+        try:
+            _stage_range(weight[0], weight[1] + vocab_start * weight_row, rows * weight_row,
+                         self.path, 0)
+            _stage_range(scale[0], scale[1] + vocab_start * scale_row, rows * scale_row,
+                         self.path, weight_bytes)
+        except (OSError, EOFError) as exc:
+            logger.warning("Engram staging failed (%s); falling back to the weight loader", exc)
+            return False
+        self._preloaded = True
+        logger.info(
+            "staged Engram rows %d..%d (%.1f GB) in %.1fs",
+            vocab_start,
+            vocab_start + rows,
+            (rows * weight_row + rows * scale_row) / 1e9,
+            time.perf_counter() - started,
+        )
+        return True
+
     def load_weight(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
         if self.group.rank_in_group == 0:
-            _engram_head_shard_weight_loader(param, loaded_weight)
+            if not (self._preloaded and _matches_staged(param, loaded_weight)):
+                _engram_head_shard_weight_loader(param, loaded_weight)
         # Read order may differ across ranks. Equal load counts ensure all shared
         # weights are ready after the last weight-loader call returns.
         torch.distributed.barrier(group=self.group.cpu_group)
@@ -959,6 +1118,9 @@ class ParallelEngramEmbedding(nn.Module):
         cpu_offload: bool = False,
         dp_shared_memory: bool = False,
         use_thp: bool = False,
+        checkpoint: str | None = None,
+        weight_name: str | None = None,
+        scale_name: str | None = None,
     ) -> None:
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
@@ -982,6 +1144,7 @@ class ParallelEngramEmbedding(nn.Module):
             raise RuntimeError("Engram CPU offload requires UVA support")
         self._views: tuple[torch.Tensor, torch.Tensor] | None = None
         self._view_src: tuple[int, int] | None = None
+        self._preloaded = False
         self.num_embeddings = num_embeddings
         self.dim = dim
         self.block_size = block_size
@@ -1003,6 +1166,27 @@ class ParallelEngramEmbedding(nn.Module):
             torch.accelerator.current_device_index()
         ).multi_processor_count
         weight, scales = self._allocate_weights()
+        if (
+            not self.dp_shared_memory
+            and self.cpu_offload
+            and checkpoint
+            and weight_name
+            and scale_name
+        ):
+            self._stage_private(checkpoint, weight_name, scale_name, weight, scales)
+        if (
+            self.dp_shared_memory
+            and checkpoint
+            and weight_name
+            and scale_name
+            and self._shared_memory is not None
+        ):
+            # One writer stages the whole row range with large reads (~3.4 GB/s) instead of copying through the
+            # safetensors mapping tensor (~0.73 GB/s warm, ~40 MB/s cold).
+            self._shared_memory.stage(
+                checkpoint, weight_name, scale_name, self.vocab_start_idx,
+                self.part_num_embeddings,
+            )
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.weight_scale_inv = nn.Parameter(scales, requires_grad=False)
         for param in (self.weight, self.weight_scale_inv):
@@ -1078,6 +1262,51 @@ class ParallelEngramEmbedding(nn.Module):
                 pin_memory=True,
             ),
         )
+
+    def _stage_private(
+        self,
+        checkpoint: str,
+        weight_name: str,
+        scale_name: str,
+        weight: torch.Tensor,
+        scales: torch.Tensor,
+    ) -> None:
+        """Fill this rank's pinned tables from the checkpoint with large reads."""
+        if not _STAGE_ENABLED:
+            return
+        w_range = _safetensors_tensor_range(checkpoint, weight_name)
+        s_range = _safetensors_tensor_range(checkpoint, scale_name)
+        if w_range is None or s_range is None:
+            logger.info("Engram staging: cannot resolve %s / %s in %s",
+                        weight_name, scale_name, checkpoint)
+            return
+        w_row = weight.stride(0) * weight.element_size()
+        s_row = scales.stride(0) * scales.element_size()
+        started = time.perf_counter()
+        try:
+            _stage_into_tensor(w_range[0], w_range[1] + self.vocab_start_idx * w_row,
+                               self.part_num_embeddings * w_row, weight)
+            _stage_into_tensor(s_range[0], s_range[1] + self.vocab_start_idx * s_row,
+                               self.part_num_embeddings * s_row, scales)
+        except (OSError, EOFError) as exc:
+            logger.warning("Engram staging failed (%s); falling back to the weight loader", exc)
+            return
+        self._preloaded = True
+        self._weight_loader = self._load_verified
+        logger.info(
+            "staged Engram rows %d..%d (%.1f GB) in %.1fs",
+            self.vocab_start_idx,
+            self.vocab_start_idx + self.part_num_embeddings,
+            (self.part_num_embeddings * w_row + self.part_num_embeddings * s_row) / 1e9,
+            time.perf_counter() - started,
+        )
+
+    def _load_verified(
+        self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
+    ) -> None:
+        """Skip the copy when the staged bytes are already in place and verify on the first load."""
+        if not (getattr(self, "_preloaded", False) and _matches_staged(param, loaded_weight)):
+            _engram_head_shard_weight_loader(param, loaded_weight)
 
     def collapse_huge_pages(self) -> None:
         """Best-effort MADV_COLLAPSE (Linux >= 6.1) of pages that faulted small."""
@@ -1548,7 +1777,7 @@ class Engram(nn.Module):
         # Named ``embed_tokens`` so the checkpoint's ``engram.embed.weight``
         # survives the mapper's ``embed.weight`` -> ``embed_tokens.weight``
         # suffix rule.
-        self.embed_tokens = self._create_embedding(layout, layer_hash_index)
+        self.embed_tokens = self._create_embedding(layout, layer_hash_index, prefix)
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         # Without sequence parallelism every TP rank holds every token, so
         # shard the output columns instead of replicating the projection.
@@ -1575,10 +1804,11 @@ class Engram(nn.Module):
         self._init_staging(max_tokens, layout.head_dim)
 
     def _create_embedding(
-        self, layout: EngramLayout, layer_hash_index: int
+        self, layout: EngramLayout, layer_hash_index: int, prefix: str
     ) -> ParallelEngramEmbedding:
         engram_config = get_current_vllm_config().engram_config
         assert engram_config is not None
+        model_config = get_current_vllm_config().model_config
         return ParallelEngramEmbedding(
             layout.num_embeddings[layer_hash_index],
             layout.head_dim,
@@ -1586,6 +1816,9 @@ class Engram(nn.Module):
             cpu_offload=engram_config.cpu_offload,
             dp_shared_memory=bool(engram_config.dp_shared_memory),
             use_thp=engram_config.use_thp,
+            checkpoint=model_config.model,
+            weight_name=f"{prefix}.embed.weight",
+            scale_name=f"{prefix}.embed.scale",
         )
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
