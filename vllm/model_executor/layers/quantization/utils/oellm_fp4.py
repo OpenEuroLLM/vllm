@@ -23,6 +23,7 @@ QAT trainer and these rollouts see the same expert weights.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -434,6 +435,16 @@ def invoke_fp4_moe(
         if k
         in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "GROUP_SIZE_M", "num_warps", "num_stages")
     }
+    if os.environ.get("OELLM_FP4_TILE", "auto") == "auto":
+        # the up-cast makes the kernel ALU-bound: narrower N tiles with 4 warps win at
+        # every M >= 16 on H100 (fp4_moe_bench --tune, 84B shapes E=90 / 360)
+        small = M <= 4
+        cfg.update(
+            BLOCK_SIZE_N=64,
+            num_warps=8 if small else 4,
+            num_stages=3 if (small or w.fmt.startswith("nvfp4")) else 4,
+        )
+        config = {**config, "BLOCK_SIZE_K": 128}
     bk = max(int(config.get("BLOCK_SIZE_K", 128)), 32, w.block)
     bk = (bk // w.block) * w.block
     grid = (triton.cdiv(EM, cfg["BLOCK_SIZE_M"]) * triton.cdiv(N, cfg["BLOCK_SIZE_N"]),)
