@@ -1523,6 +1523,16 @@ class OellmMoE(nn.Module):
         self.fp8_direct = (
             self.fp8_w8a16 and os.environ.get("OELLM_MOE_FP8_DIRECT", "0") == "1"
         )
+        # OELLM_MOE_FP4=nvfp4|nvfp4m|mxfp4|mxfp4u|mxfp4m: the routed experts are stored
+        # packed FP4 on
+        # the GPU (quantization/utils/oellm_fp4.py, the quantizer of Megatron's
+        # --qat-format of the same
+        # name), quantized at load / refit from the export's bf16 or fp8 weights; the
+        # fused-MoE kernel
+        # up-casts each tile to bf16 (W4A16). Overrides the fp8 w8a16 path.
+        self.fp4 = os.environ.get("OELLM_MOE_FP4", "") or None
+        if self.fp4 is not None:
+            self.fp8_w8a16 = self.fp8_direct = False
         self.impl = os.environ.get("OELLM_MOE", "fused")
         assert self.impl in ("fused", "naive"), self.impl
         self.local_expert_ids = None
@@ -1578,6 +1588,8 @@ class OellmMoE(nn.Module):
                         p.data = torch.empty(
                             p.shape, dtype=torch.float8_e4m3fn, device=p.device
                         )
+            if self.fp4 is not None:
+                self._init_fp4()
         else:
             assert e % self.tp == 0, f"{e} experts do not divide over {self.tp} ranks"
             self.local = e // self.tp
@@ -1592,6 +1604,71 @@ class OellmMoE(nn.Module):
             self.shared_gate_proj = nn.Linear(h, si, bias=False)
             self.shared_up_proj = nn.Linear(h, si, bias=False)
             self.shared_down_proj = nn.Linear(si, h, bias=False)
+
+    def _init_fp4(self) -> None:
+        """Packed FP4 storage for the local experts; the FusedMoE parameters become
+        placeholders."""
+        from vllm.model_executor.layers.fused_moe.fused_moe import register_fp4_w4a16
+        from vllm.model_executor.layers.quantization.utils.oellm_fp4 import (
+            Fp4Weights,
+            block_of,
+            make_placeholder,
+        )
+
+        if self.impl != "fused":
+            raise ValueError("OELLM_MOE_FP4 needs OELLM_MOE=fused")
+        fmt = self.fp4
+        assert fmt is not None
+        block_of(fmt)  # validates the format
+        self._fp4 = {}
+        for n, p in self.experts.named_parameters():
+            for name, suffix in (
+                ("gate_up_proj", "w13_weight"),
+                ("down_proj", "w2_weight"),
+            ):
+                if n.endswith(suffix):
+                    e, rows, cols = p.shape
+                    w = Fp4Weights.empty(e, rows, cols, fmt, p.device)
+                    p.data = make_placeholder(p.shape, p.dtype, p.device)
+                    register_fp4_w4a16(p.data, w)
+                    self._fp4[name] = w
+                    # buffers (not parameters): checkpoints / refits never name them
+                    self.register_buffer(f"_fp4_{name}_q", w.q, persistent=False)
+                    self.register_buffer(f"_fp4_{name}_s", w.s, persistent=False)
+                    self.register_buffer(f"_fp4_{name}_g", w.g, persistent=False)
+        assert set(self._fp4) == {"gate_up_proj", "down_proj"}, sorted(self._fp4)
+
+    def _fp4_pairs(self) -> list[tuple[int, int]]:
+        """(global, local) ids of this rank's experts."""
+        mapping = getattr(
+            self.experts, "_map_global_expert_id_to_local_expert_id", None
+        )
+        pairs = []
+        for ex in range(self.num_experts):
+            li = mapping(ex) if mapping is not None else ex
+            if li is not None and li >= 0:
+                pairs.append((ex, int(li)))
+        return pairs
+
+    @torch.no_grad()
+    def _load_fp4(self, name: str, w) -> None:
+        """Quantize this rank's experts of an export stack (bf16 tensor, or (E4M3
+        bytes, scales) of an fp8
+        export, dequantized on the GPU) into the packed storage, in place (load and
+        refit alike), a few
+        experts at a time."""
+        store = self._fp4[name]
+        pairs = self._fp4_pairs()
+        dev = store.q.device
+        if isinstance(w, tuple):  # fp8: only this rank's experts are moved to the GPU
+            q8, sc8 = w
+            w = _Fp8Experts(
+                q8, sc8, self.block, device=dev, experts=[ex for ex, _ in pairs]
+            )
+        for s in range(0, len(pairs), 8):
+            chunk = pairs[s : s + 8]
+            stack = torch.stack([w[ex].to(dev) for ex, _ in chunk])
+            store.write([li for _, li in chunk], stack)
 
     # -- routing (both implementations)
     def _route(self, hidden_states, gating_output, topk, renormalize):
@@ -1636,6 +1713,9 @@ class OellmMoE(nn.Module):
             if base not in pending or base + "_scale" not in pending:
                 return
             q, sc = pending.pop(base), pending.pop(base + "_scale")
+            if self.fp4 is not None:
+                self._load_fp4(base, (q, sc))
+                return
             if refit and self._refit_fp8(base, q, sc):
                 return
             if self.fp8_w8a16:  # the scales for the weight-only FP8 kernel (_to_fp8)
@@ -1656,6 +1736,9 @@ class OellmMoE(nn.Module):
         if self.impl == "naive":
             param = getattr(self, name)
             param.data.copy_(w[self.first : self.first + self.local])
+            return
+        if self.fp4 is not None:
+            self._load_fp4(name, w)
             return
         params = dict(self.experts.named_parameters())
         expert_ids = (

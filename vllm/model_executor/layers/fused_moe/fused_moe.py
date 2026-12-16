@@ -795,6 +795,29 @@ def invoke_fused_moe_triton_kernel(
     assert topk_weights is None or topk_weights.stride(1) == 1
     assert sorted_token_ids is None or sorted_token_ids.stride(0) == 1
 
+    if _FP4_W4A16 and B.data_ptr() in _FP4_W4A16:
+        # oellm FP4 experts (OELLM_MOE_FP4): B is the placeholder of a packed stack
+        from vllm.model_executor.layers.quantization.utils.oellm_fp4 import (
+            invoke_fp4_moe,
+        )
+
+        assert A_scale is None and B_scale is None and B_bias is None
+        assert not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+        invoke_fp4_moe(
+            A,
+            _FP4_W4A16[B.data_ptr()],
+            C,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config,
+            compute_type,
+        )
+        return
+
     fp8_w8a16 = B.dtype == torch.float8_e4m3fn and not (
         use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16
     )
@@ -935,6 +958,16 @@ def invoke_fused_moe_triton_kernel(
 # Weight-only FP8 expert stacks (E4M3) -> (fp32 scales [E, N, K / group], group),
 # by the weight's data pointer (register_fp8_w8a16), looked up at the kernel launch.
 _FP8_W8A16: dict[int, tuple[torch.Tensor, int]] = {}
+
+
+# oellm FP4 expert stacks: placeholder data_ptr -> oellm_fp4.Fp4Weights (the same dict
+# object as
+# oellm_fp4.FP4_EXPERTS, bound by register_fp4_w4a16)
+_FP4_W4A16: dict = {}
+
+
+def register_fp4_w4a16(placeholder: torch.Tensor, weights) -> None:
+    _FP4_W4A16[placeholder.data_ptr()] = weights
 
 
 def register_fp8_w8a16(weight: torch.Tensor, scale: torch.Tensor, group: int) -> None:
