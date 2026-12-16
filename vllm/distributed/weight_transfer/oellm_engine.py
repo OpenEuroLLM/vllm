@@ -29,6 +29,14 @@ norm, the LDM boundary; the embedding and the output head are shared with the ta
 are refit from the target's names as well. Without a drafter, ``mtp.*`` tensors are
 skipped with a warning. The stock separate draft session (``start_draft_weight_update``)
 is not supported by these engines.
+
+DFlash / DSpark drafter (``method: dflash`` / ``dspark``, a separate post-hoc
+checkpoint): its tensors travel as ``dspark.<checkpoint name>`` (the names of its own
+model.safetensors) in the same kind of session, e.g. a drafter-only push of a
+re-trained drafter (scripts/posttrain/drafter/push_drafter.py).
+``_DraftCheckpointRefit`` loads them in place through the drafter's own
+``load_weights`` and refreshes the fused context-KV buffers the draft step reads (a
+copy of the k / v projections and k-norms of every layer).
 """
 
 import json
@@ -64,6 +72,78 @@ def _refit_model(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
+DRAFT_PREFIXES = ("mtp.", "dspark.")
+
+
+class _DraftCheckpointRefit:
+    """In-place refit of a drafter without its own refit API (DFlash / DSpark):
+    ``dspark.<name>`` -> ``load_weights([(name, w)])`` (the loader copies into the
+    existing parameters), then the derived fused buffers are rebuilt into their
+    existing storage."""
+
+    PREFIX = "dspark."
+
+    def __init__(self, draft: torch.nn.Module) -> None:
+        self.draft = draft
+        self._ptrs: dict[str, int] | None = None
+        self._n = 0
+
+    @staticmethod
+    def supports(draft) -> bool:
+        inner = getattr(draft, "model", None)
+        return callable(getattr(draft, "load_weights", None)) and callable(
+            getattr(inner, "precompute_and_store_context_kv", None)
+        )
+
+    def begin_refit(self) -> None:
+        self._ptrs = {n: p.data_ptr() for n, p in self.draft.named_parameters()}
+        self._n = 0
+
+    def refit_names_from_target(self, target) -> set[str]:
+        return (
+            set()
+        )  # the embedding / output head it shares are the target's own tensors
+
+    @torch.no_grad()
+    def refit_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self._ptrs is None:
+            self.begin_refit()
+        ours = [
+            (n[len(self.PREFIX) :], w) for n, w in weights if n.startswith(self.PREFIX)
+        ]
+        if not ours:
+            return set()
+        self._n += len(ours)
+        self.draft.load_weights(ours)
+        return {n for n, _ in ours}
+
+    @torch.no_grad()
+    def finish_refit(self) -> dict[str, Any]:
+        moved = [
+            n
+            for n, p in self.draft.named_parameters()
+            if self._ptrs is not None and self._ptrs.get(n) not in (None, p.data_ptr())
+        ]
+        m = self.draft.model
+        layers = [layer.self_attn for layer in getattr(m, "layers", [])]
+        refreshed = []
+        fused = getattr(m, "_fused_kv_weight", None)
+        if fused is not None and layers:
+            fused.copy_(torch.cat([a.qkv_proj.weight[a.q_size :] for a in layers], 0))
+            refreshed.append("fused_kv_weight")
+            bias = getattr(m, "_fused_kv_bias", None)
+            if bias is not None:
+                bias.copy_(torch.cat([a.qkv_proj.bias[a.q_size :] for a in layers], 0))
+        knorm = getattr(m, "_k_norm_weights", None)
+        if knorm is not None and layers:
+            knorm.copy_(torch.stack([a.k_norm.weight.data for a in layers], 0))
+            refreshed.append("k_norm_weights")
+        self._ptrs = None
+        if moved:
+            raise RuntimeError(f"drafter refit moved parameter storage: {moved[:5]}")
+        return {"tensors": self._n, "refreshed": refreshed}
+
+
 class _OellmRefitRouter:
     """The in-place refit of the target and, when the server runs MTP speculative
     decoding, of its drafter: ``mtp.*`` -> drafter, the rest -> target (+ the drafter's
@@ -86,9 +166,13 @@ class _OellmRefitRouter:
 
     def _resolve_draft(self):
         draft = self._draft_getter() if self._draft_getter is not None else None
-        if draft is None or not callable(getattr(draft, "refit_weights", None)):
+        if draft is None:
             return None
-        return _refit_model(draft)
+        if callable(getattr(draft, "refit_weights", None)):
+            return _refit_model(draft)
+        if _DraftCheckpointRefit.supports(draft):
+            return _DraftCheckpointRefit(draft)
+        return None
 
     def start_weight_update(self) -> None:
         self.refit_model.begin_refit()
@@ -104,7 +188,7 @@ class _OellmRefitRouter:
         main: list[tuple[str, torch.Tensor]] = []
         draft: list[tuple[str, torch.Tensor]] = []
         for name, w in weights:
-            if name.startswith("mtp."):
+            if name.startswith(DRAFT_PREFIXES):
                 if self._draft is not None:
                     draft.append((name, w))
                 else:
@@ -126,7 +210,7 @@ class _OellmRefitRouter:
         if self._mtp_skipped:
             summary = {**summary, "mtp_skipped": self._mtp_skipped}
             logger.warning(
-                "oellm refit: %d mtp.* tensors skipped (no MTP drafter here)",
+                "oellm refit: %d drafter tensors skipped (no matching drafter here)",
                 self._mtp_skipped,
             )
         self._draft = None
