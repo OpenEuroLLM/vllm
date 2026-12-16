@@ -1451,7 +1451,8 @@ class _Fp8Experts:
         # expert at a time, the dequantization made most of a 13 min engine start.
         self.pos = None
         if experts is not None:
-            sel = torch.tensor(experts, dtype=torch.long)
+            # on the stacks' device: a refit pushes them on the GPU (NCCL)
+            sel = torch.tensor(experts, dtype=torch.long, device=q.device)
             q, scale = q.index_select(0, sel), scale.index_select(0, sel)
             self.pos = {e: i for i, e in enumerate(experts)}
         if device is not None:
